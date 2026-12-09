@@ -15,7 +15,7 @@
 3. **通用操作内聚在数据结构上**
    树遍历、命中检测、坐标变换等能力作为对应类型的方法实现（如 `DomTree::preorder()`、`LayoutTree::hit_test(point)`），不在消费方模块重复编写独立辅助函数。
 4. **单一门面导出（Facade）**
-   每个顶层模块仅通过 `mod.rs` 的 `pub use` 暴露最小公共接口，内部子模块默认私有（`mod xxx;`）。跨模块调用一律通过顶层门面导入（如 `use crate::css::{ComputedStyle, compute_style};`）。
+   采用 Rust 2018+ 模块布局：每个顶层模块仅通过同名入口文件（如 `src/dom.rs`、`src/css.rs`）的 `pub use` 暴露最小公共接口，内部子模块默认私有（`mod xxx;`），不使用传统 `mod.rs`。跨模块调用一律通过顶层门面导入（如 `use crate::css::{ComputedStyle, compute_style};`）。
 5. **渲染管线无隐式原地修改**
    - `compute_style` 仅借用 `&DomTree`，返回独立的 `StyledTree`；
    - `build_layout` 仅借用 `&DomTree` 与 `&StyledTree`，返回独立的 `LayoutTree`；
@@ -57,61 +57,62 @@ Layer 5 (协调与平台):    browser/    renderer/ (winit + tiny-skia + softbuf
 src/
 ├── main.rs                    # CLI 解析、启动网络与 UI 线程、运行 winit 事件循环
 │
-├── dom/                       # 文档树与 HTML 解析
-│   ├── mod.rs                 # 导出: DomTree, NodeId, DomNode, NodeKind, ElementData, parse_html
-│   ├── tree.rs                # Arena 存储、节点增删、preorder() 迭代器
-│   └── parser.rs              # parse_html(&str) -> DomTree（标签纠错、script 原始文本、注释）
+├── dom.rs                     # 门面导出: DomTree, NodeId, DomNode, NodeKind, ElementData, parse_html
+├── dom/                       # 文档树与两段式 HTML 解析
+│   ├── tree.rs                # Arena 存储、节点增删、preorder() 遍历
+│   ├── tokenizer.rs           # 词法状态机: &str -> Vec<Token>（Data / ScriptData / 注释 / 属性）
+│   └── parser.rs              # Tree Builder: Vec<Token> -> DomTree（隐式标签补全、自动闭合）
 │
+├── css.rs                     # 门面导出: Stylesheet, ComputedStyle, StyledTree, parse_css, compute_style
 ├── css/                       # 样式解析、强类型值与层叠计算
-│   ├── mod.rs                 # 导出: Stylesheet, ComputedStyle, StyledTree, parse_css, compute_style
 │   ├── selector.rs            # Selector (Tag / Descendant) 与特异性权重
 │   ├── value.rs               # Display, FlexDirection, JustifyContent, AlignItems, Color, Transform, Transition
 │   ├── parser.rs              # parse_css(&str) -> Stylesheet, parse_inline_style(&str)
 │   ├── cascade.rs             # compute_style(&DomTree, &[Stylesheet]) -> StyledTree
 │   └── default_ua.css         # 默认 UA 样式表（include_str! 编译期内嵌）
 │
+├── layout.rs                  # 门面导出: TextMeasurer, LayoutTree, LayoutId, Rect, build_layout
 ├── layout/                    # 纯计算排版引擎（无 GUI 依赖）
-│   ├── mod.rs                 # 导出: TextMeasurer, LayoutTree, LayoutId, Rect, build_layout
 │   ├── metrics.rs             # trait TextMeasurer + 单元测试用 MockMeasurer
 │   ├── box_tree.rs            # LayoutTree Arena、LayoutBox、LayoutKind、Rect、hit_test(x, y)
 │   ├── block.rs               # 块级流（BFC）布局
 │   ├── inline.rs              # 行内流（IFC）换行、基线对齐与表单控件盒
 │   └── flex.rs                # Flexbox 主轴/交叉轴分配、justify-content / align-items / gap
 │
+├── paint.rs                   # 门面导出: DisplayCommand, DisplayTree, LayerId, build_display_tree
 ├── paint/                     # 独立绘制树与合成层数据结构
-│   ├── mod.rs                 # 导出: DisplayCommand, DisplayTree, LayerId, build_display_tree
 │   ├── command.rs             # DisplayCommand (Rect / Text / Line / Outline / TransformLayer)
 │   └── builder.rs             # build_display_tree(&DomTree, &LayoutTree, &StyledTree) -> DisplayTree
 │
+├── net.rs                     # 门面导出: Url, NetRequest, NetResponse, SecurityPolicy, spawn_network_thread
 ├── net/                       # 常驻网络线程（独占状态，无锁）
-│   ├── mod.rs                 # 导出: Url, NetRequest, NetResponse, SecurityPolicy, spawn_network_thread
 │   ├── url.rs                 # URL 解析（http/https/file/data/about）、resolve、origin
 │   ├── http.rs                # HTTP 请求/响应、重定向、gzip/chunked
 │   ├── cookie.rs              # CookieJar 与 SameSite=Lax 发送策略
 │   ├── cache.rs               # HTTP 缓存（同时保存响应头与正文，保留 CSP）
 │   └── security.rs            # CspPolicy、同源策略、SecurityError
 │
+├── scheduler.rs               # 门面导出: EventLoop, MacroTask, DirtyLevel, TranslateAnimation
 ├── scheduler/                 # 事件循环、渲染脏分级与过渡动画
-│   ├── mod.rs                 # 导出: EventLoop, MacroTask, DirtyLevel, TranslateAnimation
 │   ├── task.rs                # MacroTask (LoadUrl / RunScript / TimerFired / XhrLoaded / UiEvent)
 │   ├── dirty.rs               # DirtyLevel (Clean / CompositeOnly / PaintOnly / FullLayout)
 │   └── animation.rs           # TranslateAnimation 60fps 线性插值器
 │
+├── js.rs                      # 门面导出: JsRuntime, JsHost
 ├── js/                        # Boa JS 引擎与原生 Promise 微任务
-│   ├── mod.rs                 # 导出: JsRuntime, JsHost
 │   ├── host.rs                # trait JsHost（DOM/属性/事件/Timer/XHR/rAF 桥接接口）
 │   ├── job_queue.rs           # 实现 boa_engine::job::JobQueue，接入原生 Promise 微任务队列
 │   └── runtime.rs             # 向 Boa 注册 document / Node / XMLHttpRequest / setTimeout / rAF
 │
+├── browser.rs                 # 门面导出: BrowserApp, ChromeAction
 ├── browser/                   # 多线程协调、Chrome 外壳与合成器
-│   ├── mod.rs                 # 导出: BrowserApp, ChromeAction
 │   ├── protocol.rs            # 线程间消息定义: UiToTab, TabToUi, AppEvent
 │   ├── chrome.rs              # 纯函数 Chrome 外壳（标签栏/地址栏/后退 -> 绘制命令 + ChromeAction）
 │   ├── tab_thread.rs          # Tab 渲染主线程循环（事件循环 + 渲染管线 + 帧提交）
 │   └── compositor.rs          # UI 侧合成器（持有已提交 DisplayTree，独立处理滚动与 transform 合成）
 │
+├── renderer.rs                # 门面导出: FontEngine, SoftwareCanvas
 └── renderer/                  # 平台窗口与光栅化后端
-    ├── mod.rs                 # 导出: FontEngine, SoftwareCanvas
     ├── font.rs                # fontdue 字体加载、实现 TextMeasurer、字形缓存
     └── canvas.rs              # tiny-skia + softbuffer 执行 DisplayTree 绘制与窗口呈现
 ```
