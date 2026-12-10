@@ -65,9 +65,10 @@ src/
 │
 ├── css.rs                     # 门面导出: Stylesheet, ComputedStyle, StyledTree
 ├── css/                       # 样式解析、强类型值与层叠计算
-│   ├── selector.rs            # Selector (Tag / Descendant) 与特异性权重
-│   ├── value.rs               # Display, FlexDirection, JustifyContent, AlignItems, Color, Transform, Transition
-│   ├── parser.rs              # Stylesheet::parse(&str), parse_inline_style(&str)
+│   ├── value.rs               # Display, FlexDirection, JustifyContent, AlignItems, Color, Edges, Transform, Transition, ComputedStyle
+│   ├── selector.rs            # Selector (#id / .class / tag / 复合 / 后代) 与特异性三元组 (id, class, tag)
+│   ├── tokenizer.rs           # CSS 词法器: &str -> Vec<CssToken>（注释 / 标识符 / 数值+单位 / 符号）
+│   ├── parser.rs              # Stylesheet::parse(&str), parse_inline_style(&str)（声明级容错）
 │   ├── cascade.rs             # StyledTree::compute(&DomTree, &[Stylesheet]) -> StyledTree
 │   └── default_ua.css         # 默认 UA 样式表（include_str! 编译期内嵌）
 │
