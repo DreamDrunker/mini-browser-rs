@@ -10,16 +10,16 @@
    不使用 `core.rs`、`models.rs`、`utils.rs`、`helpers.rs`、`common.rs`。每个文件名直接对应单一职责（如 `block.rs`、`flex.rs`、`cascade.rs`、`cookie.rs`）。
 2. **数据结构与转换阶段分离**
    - 数据文件只定义 `struct`/`enum` 及只读查询/迭代方法（如 `dom/tree.rs`、`css/value.rs`、`layout/box_tree.rs`）；
-   - 阶段文件只放输入不可变引用、返回新产物的转换函数（如 `dom/parser.rs`、`css/cascade.rs`、`paint/builder.rs`）；
+   - 阶段文件只放输入不可变引用、返回新产物的转换函数（如 `dom/tree_builder.rs`、`css/cascade.rs`、`paint/builder.rs`）；
    - 单文件控制在 150–250 行以内，超出按子职责拆分。
 3. **通用操作内聚在数据结构上**
    树遍历、命中检测、坐标变换等能力作为对应类型的方法实现（如 `DomTree::preorder()`、`LayoutTree::hit_test(point)`），不在消费方模块重复编写独立辅助函数。
 4. **单一门面导出（Facade）**
-   采用 Rust 2018+ 模块布局：每个顶层模块仅通过同名入口文件（如 `src/dom.rs`、`src/css.rs`）的 `pub use` 暴露最小公共接口，内部子模块默认私有（`mod xxx;`），不使用传统 `mod.rs`。跨模块调用一律通过顶层门面导入（如 `use crate::css::{ComputedStyle, compute_style};`）。
+   采用 Rust 2018+ 模块布局：每个顶层模块仅通过同名入口文件（如 `src/dom.rs`、`src/css.rs`）的 `pub use` 暴露最小公共接口，内部子模块默认私有（`mod xxx;`），不使用传统 `mod.rs`。跨模块调用一律通过顶层门面导入（如 `use crate::css::{ComputedStyle, StyledTree};`）。
 5. **渲染管线无隐式原地修改**
-   - `compute_style` 仅借用 `&DomTree`，返回独立的 `StyledTree`；
-   - `build_layout` 仅借用 `&DomTree` 与 `&StyledTree`，返回独立的 `LayoutTree`；
-   - `build_display_tree` 返回独立的 `DisplayTree`，不通过可变切片参数向外部容器追加数据。
+   - `StyledTree::compute` 仅借用 `&DomTree`，返回独立的 `StyledTree`；
+   - `LayoutTree::build` 仅借用 `&DomTree` 与 `&StyledTree`，返回独立的 `LayoutTree`；
+   - `DisplayTree::build` 返回独立的 `DisplayTree`，不通过可变切片参数向外部容器追加数据。
 6. **Arena 存储模型**
    `DomTree` 与 `LayoutTree` 使用扁平 `Vec` 配合 `Copy` 索引类型（`NodeId(usize)`、`LayoutId(usize)`）组织父子关系。核心渲染管线（`dom` / `css` / `layout` / `paint`）内部不使用 `Rc<RefCell<>>`；`NodeId` 直接复用为 JS 侧 DOM 句柄。
 
@@ -57,21 +57,21 @@ Layer 5 (协调与平台):    browser/    renderer/ (winit + tiny-skia + softbuf
 src/
 ├── main.rs                    # CLI 解析、启动网络与 UI 线程、运行 winit 事件循环
 │
-├── dom.rs                     # 门面导出: DomTree, NodeId, DomNode, NodeKind, ElementData, parse_html
+├── dom.rs                     # 门面导出: DomTree, NodeId, DomNode, NodeKind, ElementData
 ├── dom/                       # 文档树与两段式 HTML 解析
 │   ├── tree.rs                # Arena 存储、节点增删、preorder() 遍历
 │   ├── tokenizer.rs           # 词法状态机: &str -> Vec<Token>（Data / ScriptData / 注释 / 属性）
-│   └── parser.rs              # Tree Builder: Vec<Token> -> DomTree（隐式标签补全、自动闭合）
+│   └── tree_builder.rs        # 树构建状态机: Vec<Token> -> DomTree（InsertionMode + open_elements 栈 + Reprocess）
 │
-├── css.rs                     # 门面导出: Stylesheet, ComputedStyle, StyledTree, parse_css, compute_style
+├── css.rs                     # 门面导出: Stylesheet, ComputedStyle, StyledTree
 ├── css/                       # 样式解析、强类型值与层叠计算
 │   ├── selector.rs            # Selector (Tag / Descendant) 与特异性权重
 │   ├── value.rs               # Display, FlexDirection, JustifyContent, AlignItems, Color, Transform, Transition
-│   ├── parser.rs              # parse_css(&str) -> Stylesheet, parse_inline_style(&str)
-│   ├── cascade.rs             # compute_style(&DomTree, &[Stylesheet]) -> StyledTree
+│   ├── parser.rs              # Stylesheet::parse(&str), parse_inline_style(&str)
+│   ├── cascade.rs             # StyledTree::compute(&DomTree, &[Stylesheet]) -> StyledTree
 │   └── default_ua.css         # 默认 UA 样式表（include_str! 编译期内嵌）
 │
-├── layout.rs                  # 门面导出: TextMeasurer, LayoutTree, LayoutId, Rect, build_layout
+├── layout.rs                  # 门面导出: TextMeasurer, LayoutTree, LayoutId, Rect
 ├── layout/                    # 纯计算排版引擎（无 GUI 依赖）
 │   ├── metrics.rs             # trait TextMeasurer + 单元测试用 MockMeasurer
 │   ├── box_tree.rs            # LayoutTree Arena、LayoutBox、LayoutKind、Rect、hit_test(x, y)
@@ -79,10 +79,10 @@ src/
 │   ├── inline.rs              # 行内流（IFC）换行、基线对齐与表单控件盒
 │   └── flex.rs                # Flexbox 主轴/交叉轴分配、justify-content / align-items / gap
 │
-├── paint.rs                   # 门面导出: DisplayCommand, DisplayTree, LayerId, build_display_tree
+├── paint.rs                   # 门面导出: DisplayCommand, DisplayTree, LayerId
 ├── paint/                     # 独立绘制树与合成层数据结构
 │   ├── command.rs             # DisplayCommand (Rect / Text / Line / Outline / TransformLayer)
-│   └── builder.rs             # build_display_tree(&DomTree, &LayoutTree, &StyledTree) -> DisplayTree
+│   └── builder.rs             # DisplayTree::build(&DomTree, &LayoutTree, &StyledTree) -> DisplayTree
 │
 ├── net.rs                     # 门面导出: Url, NetRequest, NetResponse, SecurityPolicy, spawn_network_thread
 ├── net/                       # 常驻网络线程（独占状态，无锁）
@@ -124,16 +124,16 @@ src/
 ### 1. 渲染管线纯函数签名
 
 ```rust
-pub fn parse_html(input: &str) -> DomTree
-pub fn parse_css(input: &str) -> Stylesheet
-pub fn compute_style(dom: &DomTree, sheets: &[Stylesheet]) -> StyledTree
-pub fn build_layout(
+DomTree::parse(input: &str) -> DomTree
+Stylesheet::parse(input: &str) -> Stylesheet
+StyledTree::compute(dom: &DomTree, sheets: &[Stylesheet]) -> StyledTree
+LayoutTree::build(
     dom: &DomTree,
     styled: &StyledTree,
     measurer: &dyn TextMeasurer,
     viewport_width: f32,
 ) -> LayoutTree
-pub fn build_display_tree(
+DisplayTree::build(
     dom: &DomTree,
     layout: &LayoutTree,
     styled: &StyledTree,

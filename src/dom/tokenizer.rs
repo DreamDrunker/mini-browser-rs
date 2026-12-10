@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartTagData {
+    pub name: String,
+    pub attributes: HashMap<String, String>,
+    pub self_closing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Token {
-    StartTag {
-        name: String,
-        attributes: HashMap<String, String>,
-        self_closing: bool,
-    },
-    EndTag {
-        name: String,
-    },
+    StartTag(StartTagData),
+    EndTag(String),
     Text(String),
     Comment(String),
 }
@@ -112,7 +113,7 @@ impl Token {
             let name = cursor.take_while(|c| c != '>').trim().to_ascii_lowercase();
             cursor.eat(">");
             return Step {
-                token: (!name.is_empty()).then_some(Self::EndTag { name }),
+                token: (!name.is_empty()).then_some(Self::EndTag(name)),
                 rest: cursor.rest,
                 next_state: State::Data,
             };
@@ -134,11 +135,11 @@ impl Token {
             State::Data
         };
         Step {
-            token: (!name.is_empty()).then_some(Self::StartTag {
+            token: (!name.is_empty()).then_some(Self::StartTag(StartTagData {
                 name,
                 attributes,
                 self_closing,
-            }),
+            })),
             rest: cursor.rest,
             next_state,
         }
@@ -226,13 +227,13 @@ mod tests {
         assert_eq!(
             tokens,
             vec![
-                Token::StartTag {
+                Token::StartTag(StartTagData {
                     name: "p".into(),
                     attributes: HashMap::new(),
                     self_closing: false,
-                },
+                }),
                 Token::Text("Hello".into()),
-                Token::EndTag { name: "p".into() },
+                Token::EndTag("p".into()),
             ]
         );
     }
@@ -243,7 +244,7 @@ mod tests {
         assert_eq!(
             tokens,
             vec![
-                Token::StartTag {
+                Token::StartTag(StartTagData {
                     name: "div".into(),
                     attributes: HashMap::from([
                         ("title".into(), "a > b".into()),
@@ -252,12 +253,12 @@ mod tests {
                         ("disabled".into(), String::new()),
                     ]),
                     self_closing: true,
-                },
-                Token::StartTag {
+                }),
+                Token::StartTag(StartTagData {
                     name: "br".into(),
                     attributes: HashMap::new(),
                     self_closing: true,
-                },
+                }),
             ]
         );
     }
@@ -270,15 +271,13 @@ mod tests {
             tokens,
             vec![
                 Token::Comment(" hi ".into()),
-                Token::StartTag {
+                Token::StartTag(StartTagData {
                     name: "script".into(),
                     attributes: HashMap::new(),
                     self_closing: false,
-                },
+                }),
                 Token::Text("if (a < b && c > d) {}".into()),
-                Token::EndTag {
-                    name: "script".into(),
-                },
+                Token::EndTag("script".into()),
                 Token::Comment(" unclosed".into()),
             ]
         );
