@@ -82,7 +82,7 @@ impl Color {
             _ => None,
         }
     }
-    fn from_hex(hex: &str) -> Option<Self> {
+    pub fn from_hex(hex: &str) -> Option<Self> {
         if !hex.is_ascii() {
             return None;
         }
