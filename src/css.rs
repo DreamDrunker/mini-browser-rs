@@ -1,4 +1,5 @@
 mod selector;
+mod tokenizer;
 mod value;
 
 pub use selector::{CompoundSelector, Selector, Specificity};
