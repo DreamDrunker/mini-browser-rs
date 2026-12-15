@@ -3,7 +3,7 @@ use std::mem::take;
 use crate::{
     css::{Display, StyledTree},
     dom::{DomTree, NodeId, NodeKind},
-    layout::{LayoutId, LayoutKind, LayoutTree, Rect, TextMeasurer},
+    layout::{LayoutId, LayoutKind, LayoutTree, Rect, TextMeasurer, builder::LayoutBuilder},
 };
 
 const LINE_HEIGHT_RATIO: f32 = 1.25;
@@ -154,7 +154,7 @@ fn break_into_lines(items: Vec<InlineItem>, max_width: f32) -> Vec<BrokenLine> {
     lines
 }
 
-impl LayoutTree {
+impl LayoutBuilder<'_> {
     fn emit_line(
         &mut self,
         parent: LayoutId,
@@ -170,7 +170,8 @@ impl LayoutTree {
                 width: max_width,
                 height: line.min_height,
             };
-            self.push_box(None, LayoutKind::Line, rect, rect, Some(parent));
+            self.tree
+                .push_box(None, LayoutKind::Line, rect, rect, Some(parent));
             return line.min_height;
         }
         let max_ascent = line.items.iter().map(|i| i.ascent).fold(0.0, f32::max);
@@ -183,7 +184,9 @@ impl LayoutTree {
             width: max_width,
             height: line_height,
         };
-        let line_id = self.push_box(None, LayoutKind::Line, line_rect, line_rect, Some(parent));
+        let line_id =
+            self.tree
+                .push_box(None, LayoutKind::Line, line_rect, line_rect, Some(parent));
         for item in line.items {
             let rect = Rect {
                 x: origin_x + item.x_offset,
@@ -191,7 +194,8 @@ impl LayoutTree {
                 width: item.width,
                 height: item.ascent + item.descent,
             };
-            self.push_box(Some(item.node), item.kind, rect, rect, Some(line_id));
+            self.tree
+                .push_box(Some(item.node), item.kind, rect, rect, Some(line_id));
         }
         line_height
     }
@@ -202,11 +206,8 @@ impl LayoutTree {
         origin_x: f32,
         origin_y: f32,
         max_width: f32,
-        dom: &DomTree,
-        styled: &StyledTree,
-        measurer: &dyn TextMeasurer,
     ) -> f32 {
-        let items = collect_items(nodes, dom, styled, measurer);
+        let items = collect_items(nodes, self.dom, self.styled, self.measurer);
         let lines = break_into_lines(items, max_width);
         let mut cursor_y = origin_y;
         for line in lines {
@@ -234,19 +235,18 @@ mod tests {
             .into_iter()
             .find(|&id| dom.node(id).as_element().is_some_and(|e| e.tag == "p"))
             .unwrap();
-        let mut tree = LayoutTree::new();
-        let root = tree.push_box(Some(p_id), LayoutKind::Block, Rect::ZERO, Rect::ZERO, None);
-        let height = tree.layout_inline(
+        let mut builder = LayoutBuilder::new(&dom, &styled, &MockMeasurer);
+        let root = builder
+            .tree
+            .push_box(Some(p_id), LayoutKind::Block, Rect::ZERO, Rect::ZERO, None);
+        let height = builder.layout_inline(
             root,
             &dom.node(p_id).children,
             origin_x,
             origin_y,
             max_width,
-            &dom,
-            &styled,
-            &MockMeasurer,
         );
-        (tree, root, height)
+        (builder.finish(), root, height)
     }
 
     #[test]

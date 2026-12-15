@@ -1,4 +1,6 @@
+mod block;
 mod box_tree;
+mod builder;
 mod inline;
 mod metrics;
 

@@ -68,7 +68,7 @@ src/
 │   ├── value.rs               # Display, FlexDirection, JustifyContent, AlignItems, Color, Edges, Transform, Transition, ComputedStyle
 │   ├── selector.rs            # Selector (#id / .class / tag / 复合 / 后代) 与特异性三元组 (id, class, tag)
 │   ├── tokenizer.rs           # CSS 词法器: &str -> Vec<CssToken>（注释 / 标识符 / 数值+单位 / 符号）
-│   ├── parser.rs              # Stylesheet::parse(&str), parse_inline_style(&str)（声明级容错）
+│   ├── parser.rs              # Stylesheet::parse(&str), Declaration::parse_inline(&str)（声明级容错）
 │   ├── cascade.rs             # StyledTree::compute(&DomTree, &[Stylesheet]) -> StyledTree
 │   └── default_ua.css         # 默认 UA 样式表（include_str! 编译期内嵌）
 │
@@ -76,7 +76,8 @@ src/
 ├── layout/                    # 纯计算排版引擎（无 GUI 依赖）
 │   ├── metrics.rs             # trait TextMeasurer + 单元测试用 MockMeasurer
 │   ├── box_tree.rs            # LayoutTree Arena、LayoutBox、LayoutKind、Rect、hit_test(x, y)
-│   ├── block.rs               # 块级流（BFC）布局
+│   ├── builder.rs             # LayoutTree::build 与 LayoutBuilder（按 Display 统一派发）
+│   ├── block.rs               # 块级流（BFC）布局与匿名块盒包装
 │   ├── inline.rs              # 行内流（IFC）换行、基线对齐与表单控件盒
 │   └── flex.rs                # Flexbox 主轴/交叉轴分配、justify-content / align-items / gap
 │
