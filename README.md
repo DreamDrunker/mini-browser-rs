@@ -53,7 +53,7 @@ cargo run -- file://./test.html
 
 ## 当前进度
 
-- [ ] M1：DOM 解析、CSS 样式计算、Block / Inline 布局与绘制树
+- [x] M1：DOM 解析、CSS 样式计算、Block / Inline 布局与绘制树
 - [ ] M2：Flexbox 布局与 `winit` / `tiny-skia` / `fontdue` 窗口渲染
 - [ ] M3：独立网络线程、缓存、Cookie（`SameSite=Lax`）与 CSP / 同源安全
 - [ ] M4：Chrome 外壳（多标签页、地址栏、历史后退）与表单提交

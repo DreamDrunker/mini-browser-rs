@@ -1,8 +1,11 @@
 use std::iter::successors;
 
-use crate::css::{
-    AlignItems, Color, CompoundSelector, Display, Edges, FlexDirection, FontSize, FontStyle,
-    FontWeight, JustifyContent, Selector, Transform, Transition, tokenizer::CssToken,
+use crate::{
+    css::{
+        AlignItems, Color, CompoundSelector, Display, Edges, FlexDirection, FontSize, FontStyle,
+        FontWeight, JustifyContent, Selector, Transform, Transition, tokenizer::CssToken,
+    },
+    dom::{DomTree, NodeKind},
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -52,6 +55,24 @@ impl<'a> Step<'a> {
 }
 
 impl Stylesheet {
+    pub fn from_dom(dom: &DomTree) -> Vec<Self> {
+        dom.preorder()
+            .into_iter()
+            .filter(|&id| dom.node(id).as_element().is_some_and(|e| e.tag == "style"))
+            .map(|style_id| {
+                let css_text: String = dom
+                    .node(style_id)
+                    .children
+                    .iter()
+                    .filter_map(|&child_id| match &dom.node(child_id).kind {
+                        NodeKind::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                Self::parse(&css_text)
+            })
+            .collect()
+    }
     pub fn parse(input: &str) -> Self {
         let tokens = CssToken::tokenize(input);
         let rules = successors(Self::next_rule(&tokens), |step| Self::next_rule(step.rest))
