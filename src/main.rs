@@ -8,6 +8,7 @@ use crate::{
 mod css;
 mod dom;
 mod layout;
+mod net;
 mod paint;
 
 fn main() {
