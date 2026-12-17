@@ -236,9 +236,10 @@ mod tests {
             .find(|&id| dom.node(id).as_element().is_some_and(|e| e.tag == "p"))
             .unwrap();
         let mut builder = LayoutBuilder::new(&dom, &styled, &MockMeasurer);
-        let root = builder
-            .tree
-            .push_box(Some(p_id), LayoutKind::Block, Rect::ZERO, Rect::ZERO, None);
+        let root =
+            builder
+                .tree
+                .push_box(Some(p_id), LayoutKind::Block, Rect::ZERO, Rect::ZERO, None);
         let height = builder.layout_inline(
             root,
             &dom.node(p_id).children,
