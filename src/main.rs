@@ -2,6 +2,7 @@ use crate::{
     css::{StyledTree, Stylesheet},
     dom::DomTree,
     layout::{LayoutTree, MockMeasurer},
+    net::{HttpResponse, Url},
     paint::DisplayTree,
 };
 
@@ -11,32 +12,20 @@ mod layout;
 mod net;
 mod paint;
 
-fn main() {
-    let html = r#"
-           <html>
-               <head>
-                   <style>
-                       .card { background-color: yellow; padding: 10px; }
-                       .moved { transform: translate(12px, 4px); }
-                   </style>
-               </head>
-               <body>
-                   <div class="card">
-                       <h1>Mini Browser</h1>
-                       <p>Visit <a href="https://example.com">docs</a></p>
-                   </div>
-                   <div class="moved">
-                       <input value="search">
-                       <button>Go</button>
-                   </div>
-               </body>
-           </html>
-       "#;
-    let dom = DomTree::parse(html);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let raw_url = std::env::args().nth(1).unwrap_or_else(|| {
+            "data:text/html,<style>.card{background-color:yellow;padding:10px;}</style>\
+             <div class=\"card\"><h1>Mini Browser</h1><p>Visit <a href=\"https://example.com\">docs</a></p></div>"
+                .to_string()
+        });
+    let url = Url::parse(raw_url.as_str())?;
+    let response = HttpResponse::fetch_from(&url)?;
+    let dom = DomTree::parse(&response.body);
     let sheets = Stylesheet::from_dom(&dom);
     let styled = StyledTree::compute(&dom, &sheets);
     let layout = LayoutTree::build(&dom, &styled, &MockMeasurer, 800.0);
     let display_tree = DisplayTree::build(&dom, &layout, &styled);
 
     println!("{display_tree:#?}");
+    Ok(())
 }
