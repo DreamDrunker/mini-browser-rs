@@ -13,9 +13,15 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_typ
 use crate::net::{HttpScheme, Url, UrlError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HttpMethod {
+    Get,
+    Post(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpResponse {
     pub status: u16,
-    pub headers: HashMap<String, String>,
+    pub headers: HashMap<String, Vec<String>>,
     pub body: String,
     pub final_url: Url,
 }
@@ -24,7 +30,13 @@ impl HttpResponse {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .get(&name.to_ascii_lowercase())
+            .and_then(|values| values.first())
             .map(String::as_str)
+    }
+    pub fn header_all(&self, name: &str) -> &[String] {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map_or(&[], Vec::as_slice)
     }
 }
 
@@ -61,9 +73,12 @@ impl From<UrlError> for HttpError {
     }
 }
 
-const MAX_REDIRECTS: usize = 10;
 impl HttpResponse {
-    pub fn fetch_from(url: &Url) -> Result<Self, HttpError> {
+    pub(super) fn send_once(
+        url: &Url,
+        method: &HttpMethod,
+        cookie: Option<&str>,
+    ) -> Result<Self, HttpError> {
         match url {
             Url::File(path) => {
                 let body = fs::read_to_string(path)?;
@@ -75,8 +90,8 @@ impl HttpResponse {
                 })
             }
             Url::Data { media_type, body } => {
-                let mut headers: HashMap<String, String> = HashMap::new();
-                headers.insert("content-type".to_string(), media_type.clone());
+                let mut headers = HashMap::new();
+                headers.insert("content-type".into(), vec![media_type.clone()]);
                 Ok(Self {
                     status: 200,
                     headers,
@@ -90,32 +105,16 @@ impl HttpResponse {
                 body: String::new(),
                 final_url: url.clone(),
             }),
-            Url::Http { .. } => Self::fetch_http(url),
-        }
-    }
-    fn fetch_http(url: &Url) -> Result<Self, HttpError> {
-        let mut current = url.clone();
-        for _ in 0..=MAX_REDIRECTS {
-            let Url::Http {
+            Url::Http {
                 scheme,
                 host,
                 port,
                 path,
-            } = &current
-            else {
-                return Self::fetch_from(&current);
-            };
-            let raw = send_http_request(*scheme, host, *port, path)?;
-            let response = Self::from_raw_bytes(&raw, current.clone())?;
-            if matches!(response.status, 301 | 302 | 303 | 307 | 308)
-                && let Some(location) = response.header("location")
-            {
-                current = current.resolve(location)?;
-                continue;
+            } => {
+                let raw = send_http_request(*scheme, host, *port, path, method, cookie)?;
+                Self::from_raw_bytes(&raw, url.clone())
             }
-            return Ok(response);
         }
-        Err(HttpError::TooManyRedirects(MAX_REDIRECTS))
     }
     fn from_raw_bytes(raw: &[u8], final_url: Url) -> Result<Self, HttpError> {
         let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
@@ -128,16 +127,20 @@ impl HttpResponse {
 
         let (status, headers) = parse_head(head_bytes)?;
 
-        let is_chunked = headers
-            .get("transfer-encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let is_chunked = headers.get("transfer-encoding").is_some_and(|values| {
+            values
+                .iter()
+                .any(|value| value.to_ascii_lowercase().contains("chunked"))
+        });
         let body_bytes = match is_chunked {
             true => decode_chunked(raw_body)?,
             false => raw_body.to_vec(),
         };
-        let is_gzip = headers
-            .get("content-encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+        let is_gzip = headers.get("content-encoding").is_some_and(|values| {
+            values
+                .iter()
+                .any(|value| value.to_ascii_lowercase().contains("gzip"))
+        });
         let plain_bytes = match is_gzip && !body_bytes.is_empty() {
             true => {
                 let mut decoder = GzDecoder::new(body_bytes.as_slice());
@@ -171,19 +174,39 @@ static TLS_CONFIG: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
     Arc::new(config)
 });
 
-fn build_request(scheme: HttpScheme, host: &str, port: u16, path: &str) -> String {
+fn build_request(
+    scheme: HttpScheme,
+    host: &str,
+    port: u16,
+    path: &str,
+    method: &HttpMethod,
+    cookie: Option<&str>,
+) -> String {
     let host_header = match port == scheme.default_port() {
         true => host.to_string(),
         false => format!("{host}:{port}"),
     };
-    format!(
-        "GET {path} HTTP/1.1\r\n\
-        Host: {host_header}\r\n\
-        User-Agent: mini-browser-rs/0.1\r\n\
-        Accept-Encoding: gzip\r\n\
-        Connection: close\r\n\
-        \r\n"
-    )
+    let (verb, post_body) = match method {
+        HttpMethod::Get => ("GET", None),
+        HttpMethod::Post(body) => ("POST", Some(body.as_str())),
+    };
+    let head = [
+        Some(format!("{verb} {path} HTTP/1.1")),
+        Some(format!("Host: {host_header}")),
+        Some("User-Agent: mini-browser-rs/0.1".into()),
+        Some("Accept-Encoding: gzip".into()),
+        Some("Connection: close".into()),
+        cookie.map(|value| format!("Cookie: {value}")),
+        post_body.map(|_| "Content-Type: application/x-www-form-urlencoded".into()),
+        post_body.map(|body| format!("Content-Length: {}", body.len())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\r\n");
+
+    let body = post_body.unwrap_or("");
+    format!("{head}\r\n\r\n{body}")
 }
 
 fn exchange_bytes(stream: &mut (impl Read + Write), request: &[u8]) -> Result<Vec<u8>, HttpError> {
@@ -203,8 +226,10 @@ fn send_http_request(
     host: &str,
     port: u16,
     path: &str,
+    method: &HttpMethod,
+    cookie: Option<&str>,
 ) -> Result<Vec<u8>, HttpError> {
-    let request = build_request(scheme, host, port, path);
+    let request = build_request(scheme, host, port, path, method, cookie);
 
     let mut tcp = TcpStream::connect((host, port))?;
     tcp.set_read_timeout(Some(IO_TIMEOUT))?;
@@ -222,7 +247,7 @@ fn send_http_request(
     }
 }
 
-fn parse_head(head_bytes: &[u8]) -> Result<(u16, HashMap<String, String>), HttpError> {
+fn parse_head(head_bytes: &[u8]) -> Result<(u16, HashMap<String, Vec<String>>), HttpError> {
     let head_str = std::str::from_utf8(head_bytes)
         .map_err(|_| HttpError::MalformedResponse("non-UTF-8 response headers".into()))?;
     let mut lines = head_str.split("\r\n");
@@ -235,12 +260,15 @@ fn parse_head(head_bytes: &[u8]) -> Result<(u16, HashMap<String, String>), HttpE
         .ok_or_else(|| HttpError::MalformedResponse(format!("invalid status line:{status_line}")))?
         .parse::<u16>()
         .map_err(|_| HttpError::MalformedResponse(format!("invalid status code: {status_line}")))?;
-    let headers = lines
-        .filter_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
-        })
-        .collect();
+    let headers = lines.filter_map(|line| line.split_once(':')).fold(
+        HashMap::<String, Vec<String>>::new(),
+        |mut acc, (name, value)| {
+            acc.entry(name.trim().to_ascii_lowercase())
+                .or_default()
+                .push(value.trim().to_string());
+            acc
+        },
+    );
     Ok((status, headers))
 }
 fn decode_chunked(raw_body: &[u8]) -> Result<Vec<u8>, HttpError> {
@@ -285,18 +313,18 @@ mod tests {
 
     use super::*;
 
-    /// 验证非网络协议（data:、about:、file://）的本地获取行为与响应头构造。
+    /// 验证非网络协议（data:、about:、file://）的单跳本地获取行为与响应头构造。
     #[test]
     fn fetches_local_data_about_and_file_urls() {
         let data_url = Url::parse("data:text/html,<p>Hi</p>").unwrap();
-        let data_res = HttpResponse::fetch_from(&data_url).unwrap();
+        let data_res = HttpResponse::send_once(&data_url, &HttpMethod::Get, None).unwrap();
         assert_eq!(data_res.status, 200);
         assert_eq!(data_res.header("Content-Type"), Some("text/html"));
         assert_eq!(data_res.body, "<p>Hi</p>");
         assert_eq!(data_res.final_url, data_url);
 
         let about_url = Url::parse("about:blank").unwrap();
-        let about_res = HttpResponse::fetch_from(&about_url).unwrap();
+        let about_res = HttpResponse::send_once(&about_url, &HttpMethod::Get, None).unwrap();
         assert_eq!(about_res.status, 200);
         assert_eq!(about_res.body, "");
         assert_eq!(about_res.final_url, about_url);
@@ -308,7 +336,7 @@ mod tests {
         ));
         fs::write(&temp_path, "<h1>Local</h1>").unwrap();
         let file_url = Url::File(temp_path.to_string_lossy().into_owned());
-        let file_res = HttpResponse::fetch_from(&file_url).unwrap();
+        let file_res = HttpResponse::send_once(&file_url, &HttpMethod::Get, None).unwrap();
         let _ = fs::remove_file(&temp_path);
 
         assert_eq!(file_res.status, 200);
@@ -316,26 +344,40 @@ mod tests {
         assert_eq!(file_res.final_url, file_url);
     }
 
-    /// 验证响应头解析：Header 名统一归一化为小写，值保留原始大小写及冒号内容，并拒绝非法状态行。
+    /// 验证响应头解析：Header 名统一归一化为小写，值保留原始大小写及冒号内容，
+    /// 同名多值头（如多条 Set-Cookie）按顺序保留，并拒绝非法状态行。
     #[test]
     fn parses_head_lowercasing_keys_and_preserving_values() {
         let raw_head = b"HTTP/1.1 302 Found\r\n\
             Content-Type: text/html; charset=UTF-8\r\n\
             Location: https://Example.COM/Docs/Page?k=V\r\n\
+            Set-Cookie: sid=AbC123; SameSite=Lax\r\n\
+            Set-Cookie: theme=dark\r\n\
             X-Token: AbCdEf:123";
 
         let (status, headers) = parse_head(raw_head).unwrap();
         assert_eq!(status, 302);
         assert_eq!(
-            headers.get("content-type").map(String::as_str),
-            Some("text/html; charset=UTF-8")
+            headers.get("content-type"),
+            Some(&vec!["text/html; charset=UTF-8".to_string()])
         );
         // Location 必须保留路径与参数大小写，且不能被冒号截断
         assert_eq!(
-            headers.get("location").map(String::as_str),
-            Some("https://Example.COM/Docs/Page?k=V")
+            headers.get("location"),
+            Some(&vec!["https://Example.COM/Docs/Page?k=V".to_string()])
         );
-        assert_eq!(headers.get("x-token").map(String::as_str), Some("AbCdEf:123"));
+        // 同名 Set-Cookie 按出现顺序全部保留，互不覆盖
+        assert_eq!(
+            headers.get("set-cookie"),
+            Some(&vec![
+                "sid=AbC123; SameSite=Lax".to_string(),
+                "theme=dark".to_string(),
+            ])
+        );
+        assert_eq!(
+            headers.get("x-token"),
+            Some(&vec!["AbCdEf:123".to_string()])
+        );
 
         assert!(matches!(
             parse_head(b"INVALID_STATUS_LINE"),
@@ -414,70 +456,47 @@ mod tests {
         ));
     }
 
-    /// 验证本地回环 HTTP 302 相对路径重定向：保留目标路径大小写并更新 final_url。
+    /// 验证单跳 send_once：正确发送 POST 表单正文、字节级 Content-Length 与 Cookie 头，
+    /// 收到 302 和多条 Set-Cookie 时原样返回，不在传输层擅自重定向。
     #[test]
-    fn follows_http_redirects_and_updates_final_url() {
+    fn sends_single_hop_post_with_cookie_without_following_redirects() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let payload = "user=alice&note=你好";
 
         let server = thread::spawn(move || {
-            // 第 1 次请求：返回 302，重定向到带大写字母的相对路径 /FinalPage
-            let (mut stream1, _) = listener.accept().unwrap();
-            let mut req1 = [0u8; 1024];
-            let n1 = stream1.read(&mut req1).unwrap();
-            assert!(std::str::from_utf8(&req1[..n1]).unwrap().starts_with("GET /start HTTP/1.1"));
-            stream1
-                .write_all(b"HTTP/1.1 302 Found\r\nLocation: /FinalPage\r\nContent-Length: 0\r\n\r\n")
-                .unwrap();
-            drop(stream1);
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap();
+            let raw_req = std::str::from_utf8(&buf[..n]).unwrap();
 
-            // 第 2 次请求：校验路径大小写未被破坏，返回 200 正文
-            let (mut stream2, _) = listener.accept().unwrap();
-            let mut req2 = [0u8; 1024];
-            let n2 = stream2.read(&mut req2).unwrap();
-            assert!(
-                std::str::from_utf8(&req2[..n2])
-                    .unwrap()
-                    .starts_with("GET /FinalPage HTTP/1.1")
-            );
-            stream2
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<h1>Arrived</h1>")
+            assert!(raw_req.starts_with("POST /login HTTP/1.1\r\n"));
+            assert!(raw_req.contains("Cookie: pre=1\r\n"));
+            assert!(raw_req.contains("Content-Type: application/x-www-form-urlencoded\r\n"));
+            assert!(raw_req.contains(&format!("Content-Length: {}\r\n", payload.len())));
+            assert!(raw_req.ends_with(&format!("\r\n\r\n{payload}")));
+
+            stream
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\n\
+                    Location: /home\r\n\
+                    Set-Cookie: sid=xyz; SameSite=Lax\r\n\
+                    Set-Cookie: role=user\r\n\r\n",
+                )
                 .unwrap();
         });
 
-        let start_url = Url::parse(&format!("http://127.0.0.1:{port}/start")).unwrap();
-        let res = HttpResponse::fetch_from(&start_url).unwrap();
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/login")).unwrap();
+        let res = HttpResponse::send_once(&url, &HttpMethod::Post(payload.into()), Some("pre=1"))
+            .unwrap();
         server.join().unwrap();
 
-        assert_eq!(res.status, 200);
-        assert_eq!(res.body, "<h1>Arrived</h1>");
+        assert_eq!(res.status, 302);
+        assert_eq!(res.header("location"), Some("/home"));
         assert_eq!(
-            res.final_url.to_string(),
-            format!("http://127.0.0.1:{port}/FinalPage")
+            res.header_all("set-cookie"),
+            &["sid=xyz; SameSite=Lax".to_string(), "role=user".to_string()]
         );
-    }
-
-    /// 验证无限重定向保护：超过 MAX_REDIRECTS 上限时返回 TooManyRedirects 错误。
-    #[test]
-    fn rejects_redirect_loops_beyond_limit() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        let server = thread::spawn(move || {
-            for _ in 0..=MAX_REDIRECTS {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut req = [0u8; 1024];
-                let _ = stream.read(&mut req);
-                stream
-                    .write_all(b"HTTP/1.1 302 Found\r\nLocation: /loop\r\n\r\n")
-                    .unwrap();
-            }
-        });
-
-        let loop_url = Url::parse(&format!("http://127.0.0.1:{port}/loop")).unwrap();
-        let err = HttpResponse::fetch_from(&loop_url).unwrap_err();
-        server.join().unwrap();
-
-        assert!(matches!(err, HttpError::TooManyRedirects(MAX_REDIRECTS)));
+        assert_eq!(res.header_all("missing-header"), &[] as &[String]);
     }
 }
