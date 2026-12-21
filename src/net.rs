@@ -1,3 +1,4 @@
+mod cookie;
 mod http;
 mod service;
 mod url;

@@ -1,6 +1,6 @@
 use std::{sync::mpsc, thread};
 
-use crate::net::{HttpError, HttpMethod, HttpResponse, Url};
+use crate::net::{HttpError, HttpMethod, HttpResponse, Url, cookie::CookieJar};
 
 const MAX_REDIRECTS: usize = 10;
 
@@ -26,22 +26,32 @@ pub fn spawn_network_thread() -> mpsc::Sender<NetRequest> {
     tx
 }
 
-struct NetworkService {}
+struct NetworkService {
+    cookies: CookieJar,
+}
 impl NetworkService {
     fn new() -> Self {
-        Self {}
+        Self {
+            cookies: CookieJar::new(),
+        }
     }
     fn handle(
         &mut self,
         url: Url,
         method: HttpMethod,
-        _top_level_origin: Option<&str>,
+        top_level_origin: Option<&str>,
     ) -> Result<HttpResponse, HttpError> {
         let mut current_url = url;
         let mut current_method = method;
 
         for _ in 0..=MAX_REDIRECTS {
-            let response = HttpResponse::send_once(&current_url, &current_method, None)?;
+            let cookie_header =
+                self.cookies
+                    .header_for(&current_url, &current_method, top_level_origin);
+            let response =
+                HttpResponse::send_once(&current_url, &current_method, cookie_header.as_deref())?;
+            self.cookies
+                .store_from_headers(&current_url, response.header_all("set-cookie"));
             if matches!(response.status, 301 | 302 | 303 | 307 | 308)
                 && let Some(location) = response.header("location")
             {
@@ -125,8 +135,13 @@ mod tests {
 
         let net_tx = spawn_network_thread();
         let start_url = Url::parse(&format!("http://127.0.0.1:{port}/start")).unwrap();
-        let res = send_and_recv(&net_tx, start_url.clone(), HttpMethod::Get, start_url.origin())
-            .unwrap();
+        let res = send_and_recv(
+            &net_tx,
+            start_url.clone(),
+            HttpMethod::Get,
+            start_url.origin(),
+        )
+        .unwrap();
         server.join().unwrap();
 
         assert_eq!(res.status, 200);
@@ -156,8 +171,13 @@ mod tests {
 
         let net_tx = spawn_network_thread();
         let loop_url = Url::parse(&format!("http://127.0.0.1:{port}/loop")).unwrap();
-        let err = send_and_recv(&net_tx, loop_url.clone(), HttpMethod::Get, loop_url.origin())
-            .unwrap_err();
+        let err = send_and_recv(
+            &net_tx,
+            loop_url.clone(),
+            HttpMethod::Get,
+            loop_url.origin(),
+        )
+        .unwrap_err();
         server.join().unwrap();
 
         assert!(matches!(err, HttpError::TooManyRedirects(MAX_REDIRECTS)));
@@ -256,5 +276,104 @@ mod tests {
 
         assert_eq!(tab_a.join().unwrap().body, "<p>Tab-A</p>");
         assert_eq!(tab_b.join().unwrap().body, "<p>Tab-B</p>");
+    }
+
+    /// 端到端验证 PRG 登录与跨站 CSRF 防御：
+    /// 1. POST /login 返回 302 + Set-Cookie，网络线程在跳往 GET /home 时立刻自动携带该 Cookie；
+    /// 2. 登录成功后，来自恶意站点的跨站 POST /transfer 被 SameSite=Lax 剥离 Cookie，而跨站 GET 放行。
+    #[test]
+    fn carries_set_cookie_across_redirect_and_blocks_cross_site_post_csrf() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            // 第 1 跳：POST /login -> 下发 302 + Set-Cookie（保留大小写，默认 SameSite=Lax）
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut b1 = [0u8; 1024];
+            let n1 = s1.read(&mut b1).unwrap();
+            assert!(
+                std::str::from_utf8(&b1[..n1])
+                    .unwrap()
+                    .starts_with("POST /login HTTP/1.1")
+            );
+            s1.write_all(
+                b"HTTP/1.1 302 Found\r\n\
+                Location: /home\r\n\
+                Set-Cookie: sid=AbC123; SameSite=Lax\r\n\r\n",
+            )
+            .unwrap();
+            drop(s1);
+
+            // 第 2 跳：重定向到 GET /home -> 必须立刻带上刚刚种下的 Cookie: sid=AbC123
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut b2 = [0u8; 1024];
+            let n2 = s2.read(&mut b2).unwrap();
+            let req2 = std::str::from_utf8(&b2[..n2]).unwrap();
+            assert!(req2.starts_with("GET /home HTTP/1.1"));
+            assert!(req2.contains("Cookie: sid=AbC123\r\n"));
+            s2.write_all(b"HTTP/1.1 200 OK\r\n\r\nwelcome").unwrap();
+            drop(s2);
+
+            // 第 3 次请求：来自 evil.com 的跨站 POST /transfer -> 绝对不能带 Cookie
+            let (mut s3, _) = listener.accept().unwrap();
+            let mut b3 = [0u8; 1024];
+            let n3 = s3.read(&mut b3).unwrap();
+            let req3 = std::str::from_utf8(&b3[..n3]).unwrap();
+            assert!(req3.starts_with("POST /transfer HTTP/1.1"));
+            assert!(!req3.contains("Cookie:"));
+            s3.write_all(b"HTTP/1.1 401 Unauthorized\r\n\r\nblocked")
+                .unwrap();
+            drop(s3);
+
+            // 第 4 次请求：来自 evil.com 的跨站 GET /home -> SameSite=Lax 允许携带
+            let (mut s4, _) = listener.accept().unwrap();
+            let mut b4 = [0u8; 1024];
+            let n4 = s4.read(&mut b4).unwrap();
+            let req4 = std::str::from_utf8(&b4[..n4]).unwrap();
+            assert!(req4.starts_with("GET /home HTTP/1.1"));
+            assert!(req4.contains("Cookie: sid=AbC123\r\n"));
+            s4.write_all(b"HTTP/1.1 200 OK\r\n\r\nwelcome-again")
+                .unwrap();
+        });
+
+        let net_tx = spawn_network_thread();
+
+        // 1. 正常同站登录（POST -> 302 -> GET）
+        let login_url = Url::parse(&format!("http://127.0.0.1:{port}/login")).unwrap();
+        let login_res = send_and_recv(
+            &net_tx,
+            login_url.clone(),
+            HttpMethod::Post("user=alice".into()),
+            login_url.origin(),
+        )
+        .unwrap();
+        assert_eq!(login_res.status, 200);
+        assert_eq!(login_res.body, "welcome");
+
+        // 2. 跨站 POST 转账（CSRF 攻击）：Cookie 被剥离
+        let transfer_url = Url::parse(&format!("http://127.0.0.1:{port}/transfer")).unwrap();
+        let csrf_res = send_and_recv(
+            &net_tx,
+            transfer_url,
+            HttpMethod::Post("to=evil".into()),
+            Some("http://evil.com:80".into()),
+        )
+        .unwrap();
+        assert_eq!(csrf_res.status, 401);
+        assert_eq!(csrf_res.body, "blocked");
+
+        // 3. 跨站 GET 外链：SameSite=Lax 放行 Cookie
+        let home_url = Url::parse(&format!("http://127.0.0.1:{port}/home")).unwrap();
+        let link_res = send_and_recv(
+            &net_tx,
+            home_url,
+            HttpMethod::Get,
+            Some("http://evil.com:80".into()),
+        )
+        .unwrap();
+        assert_eq!(link_res.status, 200);
+        assert_eq!(link_res.body, "welcome-again");
+
+        server.join().unwrap();
     }
 }
