@@ -5,5 +5,10 @@ edition = "2024"
 
 [dependencies]
 flate2 = "1.1.11"
+fontdb = "0.23"
+fontdue = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+softbuffer = "0.4"
+tiny-skia = "0.11"
 webpki-roots = "0.26"
+winit = "0.30"
