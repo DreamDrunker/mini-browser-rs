@@ -34,6 +34,7 @@
 - **2D 绘制与上屏**：`tiny-skia` + `softbuffer`（纯 Rust CPU 内存绘制，无 C++ 工具链依赖）
 - **字体**：`fontdue`（纯 Rust 字体度量与字形光栅化，可在布局子线程安全测字宽）
 - **JS 引擎**：`boa_engine`（纯 Rust ES 引擎，支持通过 `JobQueue` 接入原生 `Promise` 微任务）
+- **网络与 TLS**：`rustls` + `webpki-roots` + `flate2`（手写 HTTP/1.1 解析、TLS 加密与 gzip 解压）
 - **线程通信**：`std::sync::mpsc`（UI/合成、Tab、网络线程之间通过消息通道传递数据）
 
 ## 运行
@@ -55,7 +56,7 @@ cargo run -- file://./test.html
 
 - [x] M1：DOM 解析、CSS 样式计算、Block / Inline 布局与绘制树
 - [ ] M2：Flexbox 布局与 `winit` / `tiny-skia` / `fontdue` 窗口渲染
-- [ ] M3：独立网络线程、缓存、Cookie（`SameSite=Lax`）与 CSP / 同源安全
+- [x] M3：独立网络线程、缓存、Cookie（`SameSite=Lax`）与 CSP / 同源安全
 - [ ] M4：Chrome 外壳（多标签页、地址栏、历史后退）与表单提交
 - [ ] M5：独立 Tab 线程、`boa_engine` 脚本桥接与 Event Loop（宏任务 / `Promise` 微任务 / `rAF`）
 - [ ] M6：`DirtyLevel` 渲染分级与双线程 `transform` 合成动画
