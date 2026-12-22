@@ -19,6 +19,7 @@ use crate::{
     renderer::{FontEngine, SoftwareCanvas},
 };
 
+mod browser;
 mod css;
 mod dom;
 mod layout;
