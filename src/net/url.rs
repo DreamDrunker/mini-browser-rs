@@ -287,7 +287,10 @@ mod tests {
             }
         );
         // 非默认端口 8443 应在 Display 中保留
-        assert_eq!(https.to_string(), "https://docs.rust-lang.org:8443/book/b/?q=1");
+        assert_eq!(
+            https.to_string(),
+            "https://docs.rust-lang.org:8443/book/b/?q=1"
+        );
         assert_eq!(
             https.origin().as_deref(),
             Some("https://docs.rust-lang.org:8443")
@@ -345,7 +348,9 @@ mod tests {
         );
         // 2. 协议相对链接继承当前 https 协议
         assert_eq!(
-            base.resolve("//cdn.example.com/app.css").unwrap().to_string(),
+            base.resolve("//cdn.example.com/app.css")
+                .unwrap()
+                .to_string(),
             "https://cdn.example.com/app.css"
         );
         // 3. 纯锚点停留在当前页面
@@ -389,10 +394,7 @@ mod tests {
     #[test]
     fn rejects_invalid_urls_with_typed_errors() {
         assert_eq!(Url::parse("example.com"), Err(UrlError::MissingScheme));
-        assert_eq!(
-            Url::parse("http:example.com"),
-            Err(UrlError::MissingScheme)
-        );
+        assert_eq!(Url::parse("http:example.com"), Err(UrlError::MissingScheme));
         assert_eq!(
             Url::parse("ftp://example.com/a"),
             Err(UrlError::UnsupportedScheme("ftp".into()))

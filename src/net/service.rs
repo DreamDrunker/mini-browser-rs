@@ -1,6 +1,6 @@
 use std::{sync::mpsc, thread};
 
-use crate::net::{HttpError, HttpMethod, HttpResponse, Url, cookie::CookieJar};
+use crate::net::{HttpError, HttpMethod, HttpResponse, Url, cache::HttpCache, cookie::CookieJar};
 
 const MAX_REDIRECTS: usize = 10;
 
@@ -26,14 +26,14 @@ pub fn spawn_network_thread() -> mpsc::Sender<NetRequest> {
     tx
 }
 
+#[derive(Default)]
 struct NetworkService {
     cookies: CookieJar,
+    cache: HttpCache,
 }
 impl NetworkService {
     fn new() -> Self {
-        Self {
-            cookies: CookieJar::new(),
-        }
+        Self::default()
     }
     fn handle(
         &mut self,
@@ -45,6 +45,9 @@ impl NetworkService {
         let mut current_method = method;
 
         for _ in 0..=MAX_REDIRECTS {
+            if let Some(cached) = self.cache.get(&current_url, &current_method) {
+                return Ok(cached);
+            }
             let cookie_header =
                 self.cookies
                     .header_for(&current_url, &current_method, top_level_origin);
@@ -52,6 +55,7 @@ impl NetworkService {
                 HttpResponse::send_once(&current_url, &current_method, cookie_header.as_deref())?;
             self.cookies
                 .store_from_headers(&current_url, response.header_all("set-cookie"));
+            self.cache.store(&current_method, &response);
             if matches!(response.status, 301 | 302 | 303 | 307 | 308)
                 && let Some(location) = response.header("location")
             {
@@ -373,6 +377,190 @@ mod tests {
         .unwrap();
         assert_eq!(link_res.status, 200);
         assert_eq!(link_res.body, "welcome-again");
+
+        server.join().unwrap();
+    }
+
+    /// 端到端验证 HTTP 缓存命中与 CSP 响应头保留：
+    /// 1. 带 max-age=60 的 GET /doc 连续请求两次仅建立 1 次 TCP 连接，且保留 Content-Security-Policy；
+    /// 2. 带 no-store 的 GET /secret 每次请求都穿透到服务端获取最新内容。
+    #[test]
+    fn serves_cached_get_without_network_hit_and_preserves_csp_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            // 连接 1：首次 GET /doc，返回可缓存 200 响应 + CSP 头
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut b1 = [0u8; 1024];
+            let n1 = s1.read(&mut b1).unwrap();
+            assert!(
+                std::str::from_utf8(&b1[..n1])
+                    .unwrap()
+                    .starts_with("GET /doc HTTP/1.1")
+            );
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\n\
+                Cache-Control: public, max-age=60\r\n\
+                Content-Security-Policy: default-src 'self'\r\n\r\n\
+                cached-v1",
+            )
+            .unwrap();
+            drop(s1);
+
+            // 连接 2：第一次 GET /secret（若第二次 GET /doc 误打到网络会立刻在此断言失败）
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut b2 = [0u8; 1024];
+            let n2 = s2.read(&mut b2).unwrap();
+            assert!(
+                std::str::from_utf8(&b2[..n2])
+                    .unwrap()
+                    .starts_with("GET /secret HTTP/1.1")
+            );
+            s2.write_all(
+                b"HTTP/1.1 200 OK\r\n\
+                Cache-Control: no-store, max-age=60\r\n\r\n\
+                secret-v1",
+            )
+            .unwrap();
+            drop(s2);
+
+            // 连接 3：第二次 GET /secret，no-store 禁止缓存，必须再次请求服务端
+            let (mut s3, _) = listener.accept().unwrap();
+            let mut b3 = [0u8; 1024];
+            let n3 = s3.read(&mut b3).unwrap();
+            assert!(
+                std::str::from_utf8(&b3[..n3])
+                    .unwrap()
+                    .starts_with("GET /secret HTTP/1.1")
+            );
+            s3.write_all(b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\r\nsecret-v2")
+                .unwrap();
+        });
+
+        let net_tx = spawn_network_thread();
+
+        let doc_url = Url::parse(&format!("http://127.0.0.1:{port}/doc")).unwrap();
+        let doc1 =
+            send_and_recv(&net_tx, doc_url.clone(), HttpMethod::Get, doc_url.origin()).unwrap();
+        let doc2 =
+            send_and_recv(&net_tx, doc_url.clone(), HttpMethod::Get, doc_url.origin()).unwrap();
+        assert_eq!(doc1.body, "cached-v1");
+        assert_eq!(doc2.body, "cached-v1");
+        assert_eq!(
+            doc2.header("content-security-policy"),
+            Some("default-src 'self'")
+        );
+
+        let secret_url = Url::parse(&format!("http://127.0.0.1:{port}/secret")).unwrap();
+        let sec1 = send_and_recv(
+            &net_tx,
+            secret_url.clone(),
+            HttpMethod::Get,
+            secret_url.origin(),
+        )
+        .unwrap();
+        let sec2 = send_and_recv(
+            &net_tx,
+            secret_url.clone(),
+            HttpMethod::Get,
+            secret_url.origin(),
+        )
+        .unwrap();
+        assert_eq!(sec1.body, "secret-v1");
+        assert_eq!(sec2.body, "secret-v2");
+
+        server.join().unwrap();
+    }
+
+    /// 端到端验证 PRG（POST -> 302 -> GET）场景下的缓存失效：
+    /// 已缓存的 GET /posts 在提交 POST /posts -> 302 /posts 后旧缓存立刻失效，
+    /// 跳转后的 GET /posts 必须回源拉取最新正文并刷新缓存。
+    #[test]
+    fn invalidates_cache_on_post_redirect_get() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            // 连接 1：首次 GET /posts，写入缓存 count=1
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut b1 = [0u8; 1024];
+            let n1 = s1.read(&mut b1).unwrap();
+            assert!(
+                std::str::from_utf8(&b1[..n1])
+                    .unwrap()
+                    .starts_with("GET /posts HTTP/1.1")
+            );
+            s1.write_all(b"HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\n\r\ncount=1")
+                .unwrap();
+            drop(s1);
+
+            // 连接 2：POST /posts 返回 302 -> /posts，应在跳转前触发旧缓存失效
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut b2 = [0u8; 1024];
+            let n2 = s2.read(&mut b2).unwrap();
+            assert!(
+                std::str::from_utf8(&b2[..n2])
+                    .unwrap()
+                    .starts_with("POST /posts HTTP/1.1")
+            );
+            s2.write_all(b"HTTP/1.1 302 Found\r\nLocation: /posts\r\n\r\n")
+                .unwrap();
+            drop(s2);
+
+            // 连接 3：重定向后的 GET /posts 回源获取最新数据 count=2
+            let (mut s3, _) = listener.accept().unwrap();
+            let mut b3 = [0u8; 1024];
+            let n3 = s3.read(&mut b3).unwrap();
+            assert!(
+                std::str::from_utf8(&b3[..n3])
+                    .unwrap()
+                    .starts_with("GET /posts HTTP/1.1")
+            );
+            s3.write_all(b"HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\n\r\ncount=2")
+                .unwrap();
+        });
+
+        let net_tx = spawn_network_thread();
+        let posts_url = Url::parse(&format!("http://127.0.0.1:{port}/posts")).unwrap();
+
+        // 1. 首次拉取入缓存，第二次直接命中缓存 count=1
+        let r1 = send_and_recv(
+            &net_tx,
+            posts_url.clone(),
+            HttpMethod::Get,
+            posts_url.origin(),
+        )
+        .unwrap();
+        let r2 = send_and_recv(
+            &net_tx,
+            posts_url.clone(),
+            HttpMethod::Get,
+            posts_url.origin(),
+        )
+        .unwrap();
+        assert_eq!(r1.body, "count=1");
+        assert_eq!(r2.body, "count=1");
+
+        // 2. 提交 POST /posts -> 302 /posts -> GET /posts，必须看到新数据 count=2
+        let r3 = send_and_recv(
+            &net_tx,
+            posts_url.clone(),
+            HttpMethod::Post("title=new".into()),
+            posts_url.origin(),
+        )
+        .unwrap();
+        assert_eq!(r3.body, "count=2");
+
+        // 3. 再次 GET /posts 命中刷新后的缓存 count=2（不再发网络请求）
+        let r4 = send_and_recv(
+            &net_tx,
+            posts_url.clone(),
+            HttpMethod::Get,
+            posts_url.origin(),
+        )
+        .unwrap();
+        assert_eq!(r4.body, "count=2");
 
         server.join().unwrap();
     }

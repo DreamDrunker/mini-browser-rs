@@ -1,3 +1,4 @@
+mod cache;
 mod cookie;
 mod http;
 mod service;
