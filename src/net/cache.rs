@@ -85,12 +85,7 @@ mod tests {
     use super::*;
 
     /// 辅助方法：构造用于缓存测试的 HttpResponse。
-    fn make_response(
-        url: &Url,
-        status: u16,
-        headers: &[(&str, &str)],
-        body: &str,
-    ) -> HttpResponse {
+    fn make_response(url: &Url, status: u16, headers: &[(&str, &str)], body: &str) -> HttpResponse {
         let mut map = HashMap::<String, Vec<String>>::new();
         for (name, value) in headers {
             map.entry(name.to_ascii_lowercase())
