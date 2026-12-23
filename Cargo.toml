@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+boa_engine = "0.22.0"
 flate2 = "1.1.11"
 fontdb = "0.23"
 fontdue = "0.9"

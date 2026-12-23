@@ -11,6 +11,7 @@ use crate::{
 mod browser;
 mod css;
 mod dom;
+mod js;
 mod layout;
 mod net;
 mod paint;
