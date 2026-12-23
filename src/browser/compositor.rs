@@ -68,3 +68,79 @@ impl Compositor {
         self.frames.get(&tab_id)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_scroll_on_same_url_recommit_and_resets_on_new_url() {
+        let mut comp = Compositor::default();
+        let tab = TabId(0);
+        let url_a = Url::parse("http://a.test/page").unwrap();
+        let url_b = Url::parse("http://a.test/other").unwrap();
+
+        comp.apply(
+            TabToUi::CommitFrame {
+                tab_id: tab,
+                display_tree: DisplayTree::default(),
+                content_height: 1000.0,
+                current_url: url_a.clone(),
+            },
+            400.0,
+        );
+        comp.scroll(tab, 250.0, 400.0);
+        assert_eq!(comp.frame(tab).unwrap().scroll_y, 250.0);
+
+        // 同 URL 重新提交（例如 resize 或输入框打字重绘）：保留 scroll_y，超界时钳制
+        comp.apply(
+            TabToUi::CommitFrame {
+                tab_id: tab,
+                display_tree: DisplayTree::default(),
+                content_height: 550.0,
+                current_url: url_a,
+            },
+            400.0,
+        );
+        assert_eq!(comp.frame(tab).unwrap().scroll_y, 150.0);
+
+        // 跳转到新 URL：scroll_y 重置回顶部 0.0
+        comp.apply(
+            TabToUi::CommitFrame {
+                tab_id: tab,
+                display_tree: DisplayTree::default(),
+                content_height: 1000.0,
+                current_url: url_b,
+            },
+            400.0,
+        );
+        assert_eq!(comp.frame(tab).unwrap().scroll_y, 0.0);
+    }
+
+    #[test]
+    fn updates_transform_layer_offset_in_place_without_replacing_frame() {
+        let mut comp = Compositor::default();
+        let tab = TabId(1);
+        comp.apply(
+            TabToUi::CommitFrame {
+                tab_id: tab,
+                display_tree: DisplayTree::default(),
+                content_height: 600.0,
+                current_url: Url::parse("http://a.test/").unwrap(),
+            },
+            300.0,
+        );
+        comp.apply(
+            TabToUi::UpdateLayer {
+                tab_id: tab,
+                layer_id: LayerId(7),
+                translation: (42.0, -10.0),
+            },
+            300.0,
+        );
+        assert_eq!(
+            comp.frame(tab).unwrap().layer_offsets.get(&LayerId(7)),
+            Some(&(42.0, -10.0))
+        );
+    }
+}

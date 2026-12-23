@@ -48,6 +48,9 @@ pub struct DisplayTree {
 }
 
 impl DisplayTree {
+    pub fn from_commands(commands: Vec<DisplayCommand>) -> Self {
+        Self { commands }
+    }
     pub fn commands(&self) -> &[DisplayCommand] {
         &self.commands
     }

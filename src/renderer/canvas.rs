@@ -1,47 +1,57 @@
+use std::collections::HashMap;
+
 use tiny_skia::{Color as SkColor, Paint, PathBuilder, Pixmap, Rect as SkRect, Stroke, Transform};
 
 use crate::{
     css::{Color, FontStyle, FontWeight},
-    paint::{DisplayCommand, DisplayTree},
+    paint::{DisplayCommand, DisplayTree, LayerId},
     renderer::FontEngine,
 };
 
 /// 基于 `tiny-skia` 的纯 CPU 内存画布。
 ///
 /// 将平台无关的 `DisplayTree` 光栅化为内存 RGBA 像素图，
-/// 再按 `0x00RRGGBB` 格式写入 `softbuffer` 窗口帧缓冲。
+/// 支持叠画多棵绘制树（例如先画页面内容再画顶部 Chrome 外壳），
+/// 最后按 `0x00RRGGBB` 格式写入 `softbuffer` 窗口帧缓冲。
 pub struct SoftwareCanvas {
     /// 存放最终画面的 RGBA 字节缓冲（每像素 4 字节：`[r, g, b, a]`）。
     pixmap: Pixmap,
 }
 
 impl SoftwareCanvas {
-    /// 将整棵 `DisplayTree` 绘制为一帧画面。
-    ///
-    /// # 参数
-    /// - `tree`: 绘制阶段产出的绘制树。
-    /// - `fonts`: 字体引擎（供文字绘制查基线与光栅化字形）。
-    /// - `width`: 画布物理像素宽（最小钳制为 1，防止窗口最小化时出错）。
-    /// - `height`: 画布物理像素高。
-    /// - `scroll_y`: 垂直滚动偏移（CSS 逻辑像素）。
-    /// - `scale`: 屏幕像素缩放比（Mac Retina 屏为 `2.0`，普通屏为 `1.0`）。
-    ///
-    /// # 返回值
-    /// 绘制完成的 `SoftwareCanvas`。
-    pub fn render(
-        tree: &DisplayTree,
-        fonts: &FontEngine,
-        width: u32,
-        height: u32,
-        scroll_y: f32,
-        scale: f32,
-    ) -> Self {
+    /// 创建一个填充纯白背景的内存画布（最小钳制为 1x1，防止窗口最小化时出错）。
+    pub fn new(width: u32, height: u32) -> Self {
         let mut pixmap =
             Pixmap::new(width.max(1), height.max(1)).expect("pixmap size clamped to at least 1x1");
         pixmap.fill(SkColor::WHITE);
-
-        paint_commands(&mut pixmap, tree.commands(), fonts, 0.0, -scroll_y, scale);
         Self { pixmap }
+    }
+
+    /// 将一棵 `DisplayTree` 绘制到当前画布上。
+    ///
+    /// # 参数
+    /// - `tree`: 绘制树（页面内容或浏览器顶栏）。
+    /// - `fonts`: 字体引擎（供文字绘制查基线与光栅化字形）。
+    /// - `layer_offsets`: 合成器维护的动态 `TransformLayer` 覆盖偏移表（O(1) 生效，无需重建绘制树）。
+    /// - `offset_y`: 整棵树的垂直逻辑像素偏移（例如页面内容为 `CHROME_HEIGHT - scroll_y`，顶栏为 `0.0`）。
+    /// - `scale`: 屏幕像素缩放比（Mac Retina 屏为 `2.0`，普通屏为 `1.0`）。
+    pub fn paint(
+        &mut self,
+        tree: &DisplayTree,
+        fonts: &FontEngine,
+        layer_offsets: &HashMap<LayerId, (f32, f32)>,
+        offset_y: f32,
+        scale: f32,
+    ) {
+        paint_commands(
+            &mut self.pixmap,
+            tree.commands(),
+            fonts,
+            layer_offsets,
+            0.0,
+            offset_y,
+            scale,
+        );
     }
 
     /// 把 `tiny-skia` 的 RGBA 字节流写入 `softbuffer` 的 `0x00RRGGBB` 帧缓冲切片。
@@ -55,11 +65,12 @@ impl SoftwareCanvas {
     }
 }
 
-/// 递归执行一组绘制命令，支持 `TransformLayer` 的平移累加。
+/// 递归执行一组绘制命令，支持 `TransformLayer` 静态平移及合成器动态偏移覆盖。
 fn paint_commands(
     pixmap: &mut Pixmap,
     commands: &[DisplayCommand],
     fonts: &FontEngine,
+    layer_offsets: &HashMap<LayerId, (f32, f32)>,
     offset_x: f32,
     offset_y: f32,
     scale: f32,
@@ -139,9 +150,21 @@ fn paint_commands(
                 );
             }
             DisplayCommand::TransformLayer {
-                tx, ty, children, ..
+                id,
+                tx,
+                ty,
+                children,
             } => {
-                paint_commands(pixmap, children, fonts, offset_x + tx, offset_y + ty, scale);
+                let (dx, dy) = layer_offsets.get(id).copied().unwrap_or((*tx, *ty));
+                paint_commands(
+                    pixmap,
+                    children,
+                    fonts,
+                    layer_offsets,
+                    offset_x + dx,
+                    offset_y + dy,
+                    scale,
+                );
             }
         }
     }
@@ -229,9 +252,9 @@ mod tests {
     };
 
     /// 验证完整无头渲染链路（DOM -> Style -> Layout(FontEngine) -> DisplayTree -> SoftwareCanvas）：
-    /// 确认背景矩形、文字像素、TransformLayer 偏移、滚屏偏移与 ARGB 输出均正确生效。
+    /// 确认背景矩形、文字像素、TransformLayer 静态与动态覆盖偏移、滚屏偏移与 ARGB 输出均生效。
     #[test]
-    fn renders_rects_text_transform_layer_and_scroll_to_argb() {
+    fn renders_rects_text_transform_layer_overrides_and_scroll_to_argb() {
         let html = r#"
             <style>
                 .box { background-color: #ff0000; padding: 10px; }
@@ -247,7 +270,9 @@ mod tests {
         let layout = LayoutTree::build(&dom, &styled, &fonts, 300.0);
         let display_tree = DisplayTree::build(&dom, &layout, &styled);
 
-        let canvas = SoftwareCanvas::render(&display_tree, &fonts, 300, 200, 0.0, 1.0);
+        let empty = HashMap::new();
+        let mut canvas = SoftwareCanvas::new(300, 200);
+        canvas.paint(&display_tree, &fonts, &empty, 0.0, 1.0);
         let mut argb = vec![0u32; 300 * 200];
         canvas.write_to_argb(&mut argb);
 
@@ -259,8 +284,26 @@ mod tests {
                 .any(|&px| px != 0x00FF_FFFF && px != 0x00FF_0000 && px != 0x0000_00FF)
         );
 
+        // 动态合成层覆盖：把蓝色图层直接移到画布外 (500, 500)，不重建 DisplayTree 即刻消失
+        let layer_id = display_tree
+            .commands()
+            .iter()
+            .find_map(|cmd| match cmd {
+                DisplayCommand::TransformLayer { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("should have a TransformLayer");
+        let overrides = HashMap::from([(layer_id, (500.0, 500.0))]);
+        let mut overridden = SoftwareCanvas::new(300, 200);
+        overridden.paint(&display_tree, &fonts, &overrides, 0.0, 1.0);
+        let mut overridden_argb = vec![0u32; 300 * 200];
+        overridden.write_to_argb(&mut overridden_argb);
+        assert!(overridden_argb.contains(&0x00FF_0000));
+        assert!(!overridden_argb.contains(&0x0000_00FF));
+
         // 向下滚动 500px 后内容全部滚出 200px 视口，画面恢复全白
-        let scrolled = SoftwareCanvas::render(&display_tree, &fonts, 300, 200, 500.0, 1.0);
+        let mut scrolled = SoftwareCanvas::new(300, 200);
+        scrolled.paint(&display_tree, &fonts, &empty, -500.0, 1.0);
         let mut scrolled_argb = vec![0u32; 300 * 200];
         scrolled.write_to_argb(&mut scrolled_argb);
         assert!(scrolled_argb.iter().all(|&px| px == 0x00FF_FFFF));
