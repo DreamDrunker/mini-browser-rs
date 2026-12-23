@@ -30,6 +30,12 @@ impl DomNode {
             NodeKind::Element(data) => Some(data),
         }
     }
+    pub fn as_element_mut(&mut self) -> Option<&mut ElementData> {
+        match &mut self.kind {
+            NodeKind::Text(_) => None,
+            NodeKind::Element(data) => Some(data),
+        }
+    }
     pub fn as_text(&self) -> Option<&str> {
         match &self.kind {
             NodeKind::Text(text) => Some(text.as_str()),
@@ -103,6 +109,17 @@ impl DomTree {
             result.push(child_id);
             for &child_id in self.nodes[child_id.0].children.iter().rev() {
                 stack.push(child_id)
+            }
+        }
+        result
+    }
+    pub fn preorder_from(&self, start: NodeId) -> Vec<NodeId> {
+        let mut result = Vec::new();
+        let mut stack = vec![start];
+        while let Some(id) = stack.pop() {
+            result.push(id);
+            for &child_id in self.nodes[id.0].children.iter().rev() {
+                stack.push(child_id);
             }
         }
         result
