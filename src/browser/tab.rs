@@ -3,6 +3,7 @@ use std::{
     iter::successors,
     sync::{Arc, mpsc},
     thread,
+    time::Instant,
 };
 
 use crate::{
@@ -13,6 +14,7 @@ use crate::{
     net::{CspPolicy, HttpError, HttpMethod, HttpResponse, NetRequest, Url},
     paint::DisplayTree,
     renderer::FontEngine,
+    scheduler::TaskScheduler,
 };
 
 struct Document {
@@ -31,6 +33,7 @@ struct TabWorker<F> {
     emit: F,
     viewport_width: f32,
     history: Vec<Url>,
+    scheduler: TaskScheduler<UiToTab>,
     document: Option<Document>,
 }
 
@@ -111,6 +114,7 @@ impl<F: Fn(TabToUi)> TabWorker<F> {
         if push_history {
             self.history.push(final_url.clone());
         }
+        self.scheduler.advance_navigation();
         self.document = Some(Document {
             url: final_url,
             dom,
@@ -227,10 +231,32 @@ where
             emit,
             viewport_width: viewport_width.max(1.0),
             history: Vec::new(),
+            scheduler: TaskScheduler::default(),
             document: None,
         };
-        for msg in rx {
-            worker.handle(msg)
+        loop {
+            match worker.scheduler.next_wakeup(Instant::now()) {
+                None => match rx.recv() {
+                    Ok(msg) => worker.scheduler.enqueue(msg),
+                    Err(_) => break,
+                },
+                Some(wait) if wait.is_zero() => {
+                    while let Ok(msg) = rx.try_recv() {
+                        worker.scheduler.enqueue(msg);
+                    }
+                }
+                Some(wait) => match rx.recv_timeout(wait) {
+                    Ok(msg) => worker.scheduler.enqueue(msg),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                },
+            }
+            if let Some(task) = worker.scheduler.pop_ready(Instant::now()) {
+                worker.handle(task)
+            }
+            if worker.scheduler.take_due_frame(Instant::now()) {
+                worker.render_and_commit();
+            }
         }
     });
     tx
@@ -301,11 +327,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{
-        css::Color,
-        net::spawn_network_thread,
-        paint::DisplayCommand,
-    };
+    use crate::{css::Color, net::spawn_network_thread, paint::DisplayCommand};
 
     fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String) {
         let mut reader = BufReader::new(stream.try_clone().unwrap());

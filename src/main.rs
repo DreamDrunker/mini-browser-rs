@@ -15,6 +15,7 @@ mod layout;
 mod net;
 mod paint;
 mod renderer;
+mod scheduler;
 
 const DEFAULT_URL: &str = "about:blank";
 
