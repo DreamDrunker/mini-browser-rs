@@ -63,6 +63,37 @@ impl DomTree {
     pub fn node_mut(&mut self, id: NodeId) -> &mut DomNode {
         &mut self.nodes[id.0]
     }
+    pub fn get(&self, id: NodeId) -> Option<&DomNode> {
+        self.nodes.get(id.0)
+    }
+    pub fn get_mut(&mut self, id: NodeId) -> Option<&mut DomNode> {
+        self.nodes.get_mut(id.0)
+    }
+    pub fn set_inner_html(&mut self, parent: NodeId, html: &str) -> bool {
+        if parent.0 >= self.nodes.len() {
+            return false;
+        }
+        let fragment = DomTree::parse(&format!("<html><body>{html}</body></html>"));
+        let Some(body_id) = fragment.preorder().into_iter().find(|&id| {
+            fragment
+                .node(id)
+                .as_element()
+                .is_some_and(|e| e.tag == "body")
+        }) else {
+            return false;
+        };
+        self.nodes[parent.0].children.clear();
+        for &child_id in &fragment.node(body_id).children {
+            self.clone_subtree_from(&fragment, child_id, parent);
+        }
+        true
+    }
+    pub fn clone_subtree_from(&mut self, src: &DomTree, src_id: NodeId, target_parent: NodeId) {
+        let new_id = self.push_node(src.node(src_id).kind.clone(), Some(target_parent));
+        for &child_id in &src.node(src_id).children {
+            self.clone_subtree_from(src, child_id, new_id);
+        }
+    }
     pub fn len(&self) -> usize {
         self.nodes.len()
     }

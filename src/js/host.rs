@@ -10,12 +10,12 @@ pub struct XhrRequest {
 }
 
 pub trait JsHost {
-    fn log(&mut self, message: &str);
+    fn log(&self, message: &str);
     fn query_selector_all(&self, selector: &str) -> Vec<NodeId>;
     fn get_attribute(&self, node: NodeId, name: &str) -> Option<String>;
-    fn set_attribute(&mut self, node: NodeId, name: &str, value: &str);
-    fn set_inner_html(&mut self, node: NodeId, html: &str);
-    fn set_timeout(&mut self, callback_id: u64, delay_ms: u64);
-    fn xhr_send(&mut self, request: XhrRequest) -> Result<Option<String>, String>;
-    fn request_animation_frame(&mut self);
+    fn set_attribute(&self, node: NodeId, name: &str, value: &str);
+    fn set_inner_html(&self, node: NodeId, html: &str);
+    fn set_timeout(&self, callback_id: u64, delay_ms: u64);
+    fn xhr_send(&self, request: XhrRequest) -> Result<Option<String>, String>;
+    fn request_animation_frame(&self);
 }

@@ -1,10 +1,8 @@
-use std::{marker::PhantomData, rc::Rc};
+use std::rc::Rc;
 
 use boa_engine::{
     Context, JsArgs, JsNativeError, JsResult, JsString, JsValue, NativeFunction, Source,
-    job::GenericJob,
-    js_string,
-    object::builtins::JsArray,
+    job::GenericJob, js_string, object::builtins::JsArray,
 };
 
 use crate::{
@@ -14,31 +12,18 @@ use crate::{
 
 const RUNTIME_JS: &str = include_str!("runtime.js");
 
-pub struct JsRuntime<H: JsHost + 'static> {
+pub struct JsRuntime {
     ctx: Context,
-    _host: PhantomData<H>,
 }
 
-impl<H: JsHost + 'static> JsRuntime<H> {
-    pub fn new(host: H) -> JsResult<Self> {
+impl JsRuntime {
+    pub fn new(host: Rc<dyn JsHost>) -> JsResult<Self> {
         let queue = Rc::new(MicrotaskQueue::default());
         let mut ctx = Context::builder().job_executor(queue).build()?;
         ctx.insert_data(host);
-        register_host_bindings::<H>(&mut ctx)?;
+        register_host_bindings(&mut ctx)?;
         ctx.eval(Source::from_bytes(RUNTIME_JS))?;
-        Ok(Self {
-            ctx,
-            _host: PhantomData,
-        })
-    }
-    pub fn host(&self) -> &H {
-        self.ctx.get_data::<H>().expect("JsHost missing")
-    }
-    pub fn host_mut(&mut self) -> &mut H {
-        self.ctx
-            .host_defined_mut()
-            .get_mut::<H>()
-            .expect("JsHost missing")
+        Ok(Self { ctx })
     }
     pub fn eval(&mut self, script: &str) -> JsResult<JsValue> {
         self.ctx.eval(Source::from_bytes(script))
@@ -54,7 +39,7 @@ impl<H: JsHost + 'static> JsRuntime<H> {
                 JsValue::from(JsString::from(event_type)),
             ],
         )?;
-        Ok(!do_default.to_boolean())
+        Ok(do_default.to_boolean())
     }
     pub fn run_timeout(&mut self, callback_id: u64) -> JsResult<()> {
         self.call_global("__runSetTimeout", &[JsValue::from(callback_id as f64)])?;
@@ -87,7 +72,7 @@ impl<H: JsHost + 'static> JsRuntime<H> {
     }
 }
 
-fn register_host_bindings<H: JsHost + 'static>(ctx: &mut Context) -> JsResult<()> {
+fn register_host_bindings(ctx: &mut Context) -> JsResult<()> {
     ctx.register_global_builtin_callable(
         js_string!("__host_log"),
         1,
@@ -96,8 +81,7 @@ fn register_host_bindings<H: JsHost + 'static>(ctx: &mut Context) -> JsResult<()
                 .get_or_undefined(0)
                 .to_string(ctx)?
                 .to_std_string_escaped();
-            ctx.host_defined_mut()
-                .get_mut::<H>()
+            ctx.get_data::<Rc<dyn JsHost>>()
                 .expect("JsHost missing")
                 .log(&msg);
             Ok(JsValue::undefined())
@@ -112,7 +96,7 @@ fn register_host_bindings<H: JsHost + 'static>(ctx: &mut Context) -> JsResult<()
                 .to_string(ctx)?
                 .to_std_string_lossy();
             let ids = ctx
-                .get_data::<H>()
+                .get_data::<Rc<dyn JsHost>>()
                 .expect("JsHost missing")
                 .query_selector_all(&selector);
             let arr = JsArray::from_iter(ids.into_iter().map(|id| JsValue::from(id.0 as u32)), ctx);
@@ -129,7 +113,7 @@ fn register_host_bindings<H: JsHost + 'static>(ctx: &mut Context) -> JsResult<()
                 .to_string(ctx)?
                 .to_std_string_lossy();
             let val = ctx
-                .get_data::<H>()
+                .get_data::<Rc<dyn JsHost>>()
                 .expect("JsHost missing")
                 .get_attribute(node, &name)
                 .unwrap_or_default();
@@ -149,8 +133,7 @@ fn register_host_bindings<H: JsHost + 'static>(ctx: &mut Context) -> JsResult<()
                 .get_or_undefined(2)
                 .to_string(ctx)?
                 .to_std_string_lossy();
-            ctx.host_defined_mut()
-                .get_mut::<H>()
+            ctx.get_data::<Rc<dyn JsHost>>()
                 .expect("JsHost missing")
                 .set_attribute(node, &name, &value);
             Ok(JsValue::undefined())
@@ -165,8 +148,7 @@ fn register_host_bindings<H: JsHost + 'static>(ctx: &mut Context) -> JsResult<()
                 .get_or_undefined(1)
                 .to_string(ctx)?
                 .to_std_string_lossy();
-            ctx.host_defined_mut()
-                .get_mut::<H>()
+            ctx.get_data::<Rc<dyn JsHost>>()
                 .expect("JsHost missing")
                 .set_inner_html(node, &html);
             Ok(JsValue::undefined())
@@ -183,8 +165,7 @@ fn register_host_bindings<H: JsHost + 'static>(ctx: &mut Context) -> JsResult<()
             } else {
                 0
             };
-            ctx.host_defined_mut()
-                .get_mut::<H>()
+            ctx.get_data::<Rc<dyn JsHost>>()
                 .expect("JsHost missing")
                 .set_timeout(id, delay_ms);
             Ok(JsValue::undefined())
@@ -216,8 +197,7 @@ fn register_host_bindings<H: JsHost + 'static>(ctx: &mut Context) -> JsResult<()
                 request_id,
             };
             let res = ctx
-                .host_defined_mut()
-                .get_mut::<H>()
+                .get_data::<Rc<dyn JsHost>>()
                 .expect("JsHost missing")
                 .xhr_send(req)
                 .map_err(|msg| JsNativeError::error().with_message(msg))?;
@@ -228,8 +208,7 @@ fn register_host_bindings<H: JsHost + 'static>(ctx: &mut Context) -> JsResult<()
         js_string!("__host_request_animation_frame"),
         0,
         NativeFunction::from_copy_closure(|_, _, ctx| {
-            ctx.host_defined_mut()
-                .get_mut::<H>()
+            ctx.get_data::<Rc<dyn JsHost>>()
                 .expect("JsHost missing")
                 .request_animation_frame();
             Ok(JsValue::undefined())
@@ -255,26 +234,29 @@ fn register_host_bindings<H: JsHost + 'static>(ctx: &mut Context) -> JsResult<()
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{
+        cell::{Cell, RefCell},
+        collections::HashMap,
+    };
 
     use super::*;
 
     #[derive(Default)]
     struct MockHost {
-        logs: Vec<String>,
+        logs: RefCell<Vec<String>>,
         selectors: HashMap<String, Vec<NodeId>>,
-        attrs: HashMap<(NodeId, String), String>,
-        inner_htmls: HashMap<NodeId, String>,
-        timeouts: Vec<(u64, u64)>,
-        xhrs: Vec<XhrRequest>,
+        attrs: RefCell<HashMap<(NodeId, String), String>>,
+        inner_htmls: RefCell<HashMap<NodeId, String>>,
+        timeouts: RefCell<Vec<(u64, u64)>>,
+        xhrs: RefCell<Vec<XhrRequest>>,
         sync_xhr_reply: Option<String>,
-        xhr_error: Option<String>,
-        raf_requests: usize,
+        xhr_error: RefCell<Option<String>>,
+        raf_requests: Cell<usize>,
     }
 
     impl JsHost for MockHost {
-        fn log(&mut self, message: &str) {
-            self.logs.push(message.to_string());
+        fn log(&self, message: &str) {
+            self.logs.borrow_mut().push(message.to_string());
         }
 
         fn query_selector_all(&self, selector: &str) -> Vec<NodeId> {
@@ -282,39 +264,42 @@ mod tests {
         }
 
         fn get_attribute(&self, node: NodeId, name: &str) -> Option<String> {
-            self.attrs.get(&(node, name.to_string())).cloned()
+            self.attrs.borrow().get(&(node, name.to_string())).cloned()
         }
 
-        fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) {
+        fn set_attribute(&self, node: NodeId, name: &str, value: &str) {
             self.attrs
+                .borrow_mut()
                 .insert((node, name.to_string()), value.to_string());
         }
 
-        fn set_inner_html(&mut self, node: NodeId, html: &str) {
-            self.inner_htmls.insert(node, html.to_string());
+        fn set_inner_html(&self, node: NodeId, html: &str) {
+            self.inner_htmls.borrow_mut().insert(node, html.to_string());
         }
 
-        fn set_timeout(&mut self, callback_id: u64, delay_ms: u64) {
-            self.timeouts.push((callback_id, delay_ms));
+        fn set_timeout(&self, callback_id: u64, delay_ms: u64) {
+            self.timeouts.borrow_mut().push((callback_id, delay_ms));
         }
 
-        fn xhr_send(&mut self, request: XhrRequest) -> Result<Option<String>, String> {
+        fn xhr_send(&self, request: XhrRequest) -> Result<Option<String>, String> {
             let is_async = request.is_async;
-            self.xhrs.push(request);
-            if let Some(err) = &self.xhr_error {
+            self.xhrs.borrow_mut().push(request);
+            if let Some(err) = self.xhr_error.borrow().as_ref() {
                 return Err(err.clone());
             }
             if is_async {
                 Ok(None)
             } else {
                 Ok(Some(
-                    self.sync_xhr_reply.clone().unwrap_or_else(|| "sync-ok".into()),
+                    self.sync_xhr_reply
+                        .clone()
+                        .unwrap_or_else(|| "sync-ok".into()),
                 ))
             }
         }
 
-        fn request_animation_frame(&mut self) {
-            self.raf_requests += 1;
+        fn request_animation_frame(&self) {
+            self.raf_requests.set(self.raf_requests.get() + 1);
         }
     }
 
@@ -328,7 +313,8 @@ mod tests {
         host.selectors.insert("input".into(), vec![input]);
         host.selectors.insert("strong".into(), vec![strong]);
 
-        let mut rt = JsRuntime::new(host).unwrap();
+        let host = Rc::new(host);
+        let mut rt = JsRuntime::new(host.clone()).unwrap();
         rt.eval(
             r#"
             var allow_submit = true;
@@ -347,30 +333,29 @@ mod tests {
         )
         .unwrap();
 
-        // 短内容允许提交
-        rt.host_mut()
-            .set_attribute(input, "value", "hello");
-        assert!(!rt.dispatch_event(input, "keydown").unwrap());
+        // 短内容允许提交（dispatchEvent 按 DOM 标准返回 true 表示未拦截）
+        host.set_attribute(input, "value", "hello");
+        assert!(rt.dispatch_event(input, "keydown").unwrap());
         assert_eq!(
-            rt.host().inner_htmls.get(&strong).map(String::as_str),
+            host.inner_htmls.borrow().get(&strong).map(String::as_str),
             Some("")
         );
-        assert!(!rt.dispatch_event(form, "submit").unwrap());
+        assert!(rt.dispatch_event(form, "submit").unwrap());
 
-        // 超长内容显示提示并阻止提交
-        rt.host_mut()
-            .set_attribute(input, "value", "123456");
-        assert!(!rt.dispatch_event(input, "keydown").unwrap());
+        // 超长内容显示提示并阻止提交（preventDefault 后返回 false）
+        host.set_attribute(input, "value", "123456");
+        assert!(rt.dispatch_event(input, "keydown").unwrap());
         assert_eq!(
-            rt.host().inner_htmls.get(&strong).map(String::as_str),
+            host.inner_htmls.borrow().get(&strong).map(String::as_str),
             Some("Comment too long!")
         );
-        assert!(rt.dispatch_event(form, "submit").unwrap());
+        assert!(!rt.dispatch_event(form, "submit").unwrap());
     }
 
     #[test]
     fn interleaves_promise_and_queue_microtask_and_runs_timeout_and_raf() {
-        let mut rt = JsRuntime::new(MockHost::default()).unwrap();
+        let host = Rc::new(MockHost::default());
+        let mut rt = JsRuntime::new(host.clone()).unwrap();
         rt.eval(
             r#"
             Promise.resolve().then(() => console.log("promise1"));
@@ -387,33 +372,37 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(rt.host().logs, vec!["sync 1"]);
-        assert_eq!(rt.host().timeouts, vec![(1, 25)]);
-        assert_eq!(rt.host().raf_requests, 1);
+        assert_eq!(*host.logs.borrow(), vec!["sync 1"]);
+        assert_eq!(*host.timeouts.borrow(), vec![(1, 25)]);
+        assert_eq!(host.raf_requests.get(), 1);
 
         // 微任务按注册顺序严格 FIFO 排空
         rt.drain_microtasks().unwrap();
         assert_eq!(
-            rt.host().logs,
+            *host.logs.borrow(),
             vec!["sync 1", "promise1", "micro1", "promise2"]
         );
 
         // 触发定时器回调
         rt.run_timeout(1).unwrap();
-        assert_eq!(rt.host().logs.last().map(String::as_str), Some("timer_fired"));
+        assert_eq!(
+            host.logs.borrow().last().map(String::as_str),
+            Some("timer_fired")
+        );
 
         // 第 1 帧 rAF 只跑 raf1，并在回调内预约第 2 帧（不会在同一帧死循环）
         rt.run_raf_handlers().unwrap();
-        assert_eq!(rt.host().logs.last().map(String::as_str), Some("raf1"));
-        assert_eq!(rt.host().raf_requests, 2);
+        assert_eq!(host.logs.borrow().last().map(String::as_str), Some("raf1"));
+        assert_eq!(host.raf_requests.get(), 2);
 
         rt.run_raf_handlers().unwrap();
-        assert_eq!(rt.host().logs.last().map(String::as_str), Some("raf2"));
+        assert_eq!(host.logs.borrow().last().map(String::as_str), Some("raf2"));
     }
 
     #[test]
     fn handles_sync_async_and_blocked_xhr() {
-        let mut rt = JsRuntime::new(MockHost::default()).unwrap();
+        let host = Rc::new(MockHost::default());
+        let mut rt = JsRuntime::new(host.clone()).unwrap();
 
         // 同步 XHR
         rt.eval(
@@ -425,8 +414,8 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(rt.host().logs, vec!["sync:sync-ok"]);
-        assert!(!rt.host().xhrs[0].is_async);
+        assert_eq!(*host.logs.borrow(), vec!["sync:sync-ok"]);
+        assert!(!host.xhrs.borrow()[0].is_async);
 
         // 异步 XHR + onload
         rt.eval(
@@ -438,17 +427,17 @@ mod tests {
             "#,
         )
         .unwrap();
-        let req = rt.host().xhrs[1].clone();
+        let req = host.xhrs.borrow()[1].clone();
         assert_eq!(req.method, "POST");
         assert_eq!(req.url, "/api");
         assert_eq!(req.body.as_deref(), Some("k=v"));
         assert!(req.is_async);
 
         rt.run_xhr_onload(req.request_id, "async-body").unwrap();
-        assert_eq!(rt.host().logs[1], "load:async-body");
+        assert_eq!(host.logs.borrow()[1], "load:async-body");
 
         // 同源/CSP 拦截直接抛出可捕获的 JS Error
-        rt.host_mut().xhr_error = Some("blocked by CSP".into());
+        *host.xhr_error.borrow_mut() = Some("blocked by CSP".into());
         rt.eval(
             r#"
             try {
@@ -461,6 +450,6 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(rt.host().logs[2], "caught:blocked by CSP");
+        assert_eq!(host.logs.borrow()[2], "caught:blocked by CSP");
     }
 }

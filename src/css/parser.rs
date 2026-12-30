@@ -145,6 +145,9 @@ impl Selector {
             })
             .collect()
     }
+    pub fn parse_str(input: &str) -> Vec<Self> {
+        Self::parse_list(&CssToken::tokenize(input))
+    }
     fn parse_compound(tokens: &[CssToken]) -> Option<CompoundSelector> {
         let mut compound = CompoundSelector::default();
         let mut rest = tokens;
