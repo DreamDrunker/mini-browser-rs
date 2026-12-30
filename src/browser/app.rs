@@ -18,6 +18,7 @@ use crate::{
     browser::{
         chrome::{CHROME_HEIGHT, Chrome, ChromeAction},
         compositor::Compositor,
+        doc_host::TabSender,
         protocol::{TabId, TabToUi, UiToTab},
         tab::spawn_tab_thread,
     },
@@ -34,7 +35,7 @@ pub struct BrowserApp {
     net_tx: mpsc::Sender<NetRequest>,
     fonts: Arc<FontEngine>,
     proxy: EventLoopProxy<TabToUi>,
-    tabs: Vec<(TabId, mpsc::Sender<UiToTab>)>,
+    tabs: Vec<(TabId, TabSender)>,
     active_tab: TabId,
     next_tab_id: usize,
     compositor: Compositor,

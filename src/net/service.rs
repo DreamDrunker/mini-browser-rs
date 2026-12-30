@@ -8,7 +8,7 @@ pub struct NetRequest {
     pub url: Url,
     pub method: HttpMethod,
     pub top_level_origin: Option<String>,
-    pub reply_to: mpsc::Sender<Result<HttpResponse, HttpError>>,
+    pub on_done: Box<dyn FnOnce(Result<HttpResponse, HttpError>) + Send>,
 }
 
 pub fn spawn_network_thread() -> mpsc::Sender<NetRequest> {
@@ -17,9 +17,8 @@ pub fn spawn_network_thread() -> mpsc::Sender<NetRequest> {
     thread::spawn(move || {
         let mut service = NetworkService::new();
         for req in rx {
-            let reply_to = req.reply_to;
             let result = service.handle(req.url, req.method, req.top_level_origin.as_deref());
-            let _ = reply_to.send(result);
+            (req.on_done)(result);
         }
     });
 
@@ -96,7 +95,9 @@ mod tests {
                 url,
                 method,
                 top_level_origin,
-                reply_to: reply_tx,
+                on_done: Box::new(move |res| {
+                    let _ = reply_tx.send(res);
+                }),
             })
             .unwrap();
         reply_rx.recv().unwrap()

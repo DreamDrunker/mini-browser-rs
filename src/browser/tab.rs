@@ -1,15 +1,21 @@
 use std::{
+    cell::{Cell, RefCell},
     fmt::Write,
     iter::successors,
+    rc::Rc,
     sync::{Arc, mpsc},
     thread,
     time::Instant,
 };
 
 use crate::{
-    browser::protocol::{TabId, TabToUi, UiToTab},
+    browser::{
+        doc_host::{Document, TabSender, TabState, TabTask},
+        protocol::{TabId, TabToUi, UiToTab},
+    },
     css::{StyledTree, Stylesheet},
     dom::{DomTree, NodeId},
+    js::JsRuntime,
     layout::LayoutTree,
     net::{CspPolicy, HttpError, HttpMethod, HttpResponse, NetRequest, Url},
     paint::DisplayTree,
@@ -17,54 +23,110 @@ use crate::{
     scheduler::TaskScheduler,
 };
 
-struct Document {
-    url: Url,
-    dom: DomTree,
-    sheets: Vec<Stylesheet>,
-    layout: LayoutTree,
-    csp: CspPolicy,
-    focused_input: Option<NodeId>,
-}
-
 struct TabWorker<F> {
     tab_id: TabId,
-    net_tx: mpsc::Sender<NetRequest>,
     fonts: Arc<FontEngine>,
     emit: F,
     viewport_width: f32,
     history: Vec<Url>,
-    scheduler: TaskScheduler<UiToTab>,
-    document: Option<Document>,
+    state: Rc<TabState>,
+    js: Option<JsRuntime>,
 }
 
 impl<F: Fn(TabToUi)> TabWorker<F> {
-    fn handle(&mut self, msg: UiToTab) {
-        match msg {
-            UiToTab::LoadUrl(url) => {
-                self.navigate(url, HttpMethod::Get, true);
-            }
-            UiToTab::Resize { width, .. } => {
-                self.viewport_width = width.max(1.0);
-                if self.document.is_some() {
-                    self.render_and_commit();
+    fn handle(&mut self, task: TabTask) -> bool {
+        match task {
+            TabTask::Shutdown => return false,
+            TabTask::Ui(msg) => match msg {
+                UiToTab::LoadUrl(url) => {
+                    self.navigate(url, HttpMethod::Get, true);
                 }
-            }
-            UiToTab::GoBack => {
-                if self.history.len() > 1 {
-                    self.history.pop();
-                    if let Some(prev_url) = self.history.last().cloned() {
-                        self.navigate(prev_url, HttpMethod::Get, false);
+                UiToTab::Resize { width, .. } => {
+                    self.viewport_width = width.max(1.0);
+                    if self.state.document.borrow().is_some() {
+                        self.render_and_commit();
                     }
                 }
+                UiToTab::GoBack => {
+                    if self.history.len() > 1 {
+                        self.history.pop();
+                        if let Some(prev_url) = self.history.last().cloned() {
+                            self.navigate(prev_url, HttpMethod::Get, false);
+                        }
+                    }
+                }
+                UiToTab::Click { x, y } => {
+                    self.handle_click(x, y);
+                }
+                UiToTab::KeyInput(ch) => {
+                    self.handle_key_input(ch);
+                }
+                UiToTab::Backspace => {
+                    self.handle_backspace();
+                }
+            },
+            TabTask::Timer {
+                nav_id,
+                callback_id,
+            } => {
+                if !self.state.scheduler.borrow().is_current(nav_id) {
+                    return true;
+                }
+                if let Some(js) = self.js.as_mut() {
+                    let _ = js
+                        .run_timeout(callback_id)
+                        .inspect_err(|err| eprintln!("[js timer error] {err}"));
+                }
             }
-            UiToTab::Click { x, y } => self.handle_click(x, y),
-            UiToTab::KeyInput(ch) => {
-                self.handle_key_input(ch);
+            TabTask::XhrLoaded {
+                nav_id,
+                request_id,
+                body,
+            } => {
+                if !self.state.scheduler.borrow().is_current(nav_id) {
+                    return true;
+                }
+                if let Some(js) = self.js.as_mut() {
+                    let _ = js
+                        .run_xhr_onload(request_id, &body)
+                        .inspect_err(|err| eprintln!("[js xhr error] {err}"));
+                }
             }
-            UiToTab::Backspace => {
-                self.handle_backspace();
-            }
+        };
+        true
+    }
+    fn run_frame(&mut self) {
+        if let Some(js) = self.js.as_mut() {
+            let _ = js
+                .run_raf_handlers()
+                .inspect_err(|err| eprintln!("[js raf error] {err}"));
+            let _ = js
+                .drain_microtasks()
+                .inspect_err(|err| eprintln!("[js microtask error] {err}"));
         }
+        self.render_and_commit();
+    }
+    fn after_js(&mut self) -> Option<()> {
+        let _ = self
+            .js
+            .as_mut()?
+            .drain_microtasks()
+            .inspect_err(|err| eprintln!("[js microtask error] {err}"));
+        self.state
+            .needs_render
+            .take()
+            .then(|| self.render_and_commit());
+        Some(())
+    }
+    fn dispatch_event(&mut self, node: NodeId, event_type: &str) -> bool {
+        self.js
+            .as_mut()
+            .and_then(|js| {
+                js.dispatch_event(node, event_type)
+                    .inspect_err(|err| eprintln!("[js event error] {err}"))
+                    .ok()
+            })
+            .unwrap_or(true)
     }
     fn fetch(
         &self,
@@ -73,12 +135,15 @@ impl<F: Fn(TabToUi)> TabWorker<F> {
         top_level_origin: Option<String>,
     ) -> Result<HttpResponse, HttpError> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.net_tx
+        self.state
+            .net_tx
             .send(NetRequest {
                 url,
                 method,
                 top_level_origin,
-                reply_to: reply_tx,
+                on_done: Box::new(move |res| {
+                    let _ = reply_tx.send(res);
+                }),
             })
             .map_err(|_| HttpError::MalformedResponse("network thread disconnected".into()))?;
         reply_rx
@@ -87,9 +152,11 @@ impl<F: Fn(TabToUi)> TabWorker<F> {
     }
     fn navigate(&mut self, url: Url, method: HttpMethod, push_history: bool) -> Option<()> {
         let top_level_origin = self
+            .state
             .document
+            .borrow()
             .as_ref()
-            .and_then(|document| document.url.origin());
+            .and_then(|doc| doc.url.origin());
         let response = self.fetch(url, method, top_level_origin).ok()?;
         let final_url = response.final_url.clone();
         let csp = CspPolicy::from_response(&response);
@@ -111,11 +178,35 @@ impl<F: Fn(TabToUi)> TabWorker<F> {
             })
             .chain(Stylesheet::from_dom(&dom))
             .collect::<Vec<_>>();
+        let scripts: Vec<String> = dom
+            .preorder()
+            .into_iter()
+            .filter_map(|node_id| {
+                let el = dom.node(node_id).as_element()?;
+                (el.tag == "script").then_some(())?;
+                if let Some(src) = el.attributes.get("src") {
+                    let script_url = final_url.resolve(src).ok()?;
+                    csp.check_allowed(&final_url, &script_url).ok()?;
+                    let res = self
+                        .fetch(script_url, HttpMethod::Get, final_url.origin())
+                        .ok()?;
+                    Some(res.body)
+                } else {
+                    let inline: String = dom
+                        .node(node_id)
+                        .children
+                        .iter()
+                        .filter_map(|&cid| dom.node(cid).as_text())
+                        .collect();
+                    (!inline.trim().is_empty()).then_some(inline)
+                }
+            })
+            .collect();
         if push_history {
             self.history.push(final_url.clone());
         }
-        self.scheduler.advance_navigation();
-        self.document = Some(Document {
+        self.state.scheduler.borrow_mut().advance_navigation();
+        *self.state.document.borrow_mut() = Some(Document {
             url: final_url,
             dom,
             sheets,
@@ -123,89 +214,155 @@ impl<F: Fn(TabToUi)> TabWorker<F> {
             csp,
             focused_input: None,
         });
+        self.state.needs_render.set(false);
+        let mut js = JsRuntime::new(self.state.clone()).ok()?;
+        for script in scripts {
+            let _ = js
+                .eval(&script)
+                .inspect_err(|err| eprintln!("[js error] {err}"));
+            let _ = js
+                .drain_microtasks()
+                .inspect_err(|err| eprintln!("[js microtask error] {err}"));
+        }
+        self.js = Some(js);
         self.render_and_commit();
         Some(())
     }
     fn render_and_commit(&mut self) -> Option<()> {
-        let document = self.document.as_mut()?;
-        let styled = StyledTree::compute(&document.dom, &document.sheets);
-        document.layout = LayoutTree::build(
-            &document.dom,
-            &styled,
-            self.fonts.as_ref(),
-            self.viewport_width,
-        );
-        let content_height = document
+        let mut guard = self.state.document.borrow_mut();
+        let doc = guard.as_mut()?;
+        let styled = StyledTree::compute(&doc.dom, &doc.sheets);
+        doc.layout = LayoutTree::build(&doc.dom, &styled, self.fonts.as_ref(), self.viewport_width);
+        let content_height = doc
             .layout
             .root()
-            .map_or(0.0, |root| document.layout.get(root).padding_rect.bottom());
-        let display_tree = DisplayTree::build(&document.dom, &document.layout, &styled);
+            .map_or(0.0, |root| doc.layout.get(root).padding_rect.bottom());
+        let display_tree = DisplayTree::build(&doc.dom, &doc.layout, &styled);
         (self.emit)(TabToUi::CommitFrame {
             tab_id: self.tab_id,
             display_tree,
             content_height,
-            current_url: document.url.clone(),
+            current_url: doc.url.clone(),
         });
+        self.state.needs_render.set(false);
         Some(())
     }
     fn handle_click(&mut self, x: f32, y: f32) {
         enum ClickAction {
-            Navigate(Url, HttpMethod),
-            Focus(Option<NodeId>),
+            Link {
+                node: NodeId,
+                url: Url,
+            },
+            Focus {
+                node: NodeId,
+            },
+            Submit {
+                button: NodeId,
+                form: NodeId,
+                url: Url,
+                method: HttpMethod,
+            },
+            Element {
+                node: NodeId,
+            },
+            ClearFocus,
         }
         let action = {
-            let Some(document) = self.document.as_ref() else {
+            let guard = self.state.document.borrow();
+            let Some(doc) = guard.as_ref() else {
                 return;
             };
-            document
-                .layout
+            doc.layout
                 .hit_test(x, y)
                 .and_then(|hit| {
-                    successors(Some(hit), |&cur| document.dom.node(cur).parent).find_map(|id| {
-                        let el = document.dom.node(id).as_element()?;
-                        match el.tag.as_str() {
-                            "a" => {
-                                let href = el.attributes.get("href")?;
-                                let target = document.url.resolve(href).ok()?;
-                                Some(ClickAction::Navigate(target, HttpMethod::Get))
+                    successors(Some(hit), |&cur| doc.dom.node(cur).parent)
+                        .find_map(|id| {
+                            let el = doc.dom.node(id).as_element()?;
+                            match el.tag.as_str() {
+                                "a" => {
+                                    let href = el.attributes.get("href")?;
+                                    let url = doc.url.resolve(href).ok()?;
+                                    Some(ClickAction::Link { node: id, url })
+                                }
+                                "input" => Some(ClickAction::Focus { node: id }),
+                                "button" => match build_form_submission(&doc.dom, &doc.url, id) {
+                                    Some((form, url, method)) => Some(ClickAction::Submit {
+                                        button: id,
+                                        form,
+                                        url,
+                                        method,
+                                    }),
+                                    None => Some(ClickAction::Element { node: id }),
+                                },
+                                _ => None,
                             }
-                            "input" => Some(ClickAction::Focus(Some(id))),
-                            "button" => {
-                                let (target, method) =
-                                    build_form_submission(&document.dom, &document.url, id)?;
-                                Some(ClickAction::Navigate(target, method))
-                            }
-                            _ => None,
-                        }
-                    })
+                        })
+                        .or_else(|| {
+                            successors(Some(hit), |&cur| doc.dom.node(cur).parent)
+                                .find(|&id| doc.dom.node(id).as_element().is_some())
+                                .map(|node| ClickAction::Element { node })
+                        })
                 })
-                .unwrap_or(ClickAction::Focus(None))
+                .unwrap_or(ClickAction::ClearFocus)
         };
         match action {
-            ClickAction::Navigate(url, method) => {
-                self.navigate(url, method, true);
-            }
-            ClickAction::Focus(input_id) => {
-                if let Some(document) = self.document.as_mut() {
-                    document.focused_input = input_id;
+            ClickAction::Link { node, url } => {
+                if self.dispatch_event(node, "click") {
+                    self.navigate(url, HttpMethod::Get, true);
                 }
             }
-        };
+            ClickAction::Focus { node } => {
+                if self.dispatch_event(node, "click")
+                    && let Some(doc) = self.state.document.borrow_mut().as_mut()
+                {
+                    doc.focused_input = Some(node)
+                }
+            }
+            ClickAction::Submit {
+                button,
+                form,
+                url,
+                method,
+            } => {
+                if self.dispatch_event(button, "click") && self.dispatch_event(form, "submit") {
+                    self.navigate(url, method, true);
+                }
+            }
+            ClickAction::Element { node } => {
+                self.dispatch_event(node, "click");
+                if let Some(doc) = self.state.document.borrow_mut().as_mut() {
+                    doc.focused_input = None;
+                }
+            }
+            ClickAction::ClearFocus => {
+                if let Some(doc) = self.state.document.borrow_mut().as_mut() {
+                    doc.focused_input = None;
+                }
+            }
+        }
     }
     fn handle_key_input(&mut self, ch: char) -> Option<()> {
         (!ch.is_control()).then_some(())?;
-        let document = self.document.as_mut()?;
-        let input_id = document.focused_input?;
-        let el = document.dom.node_mut(input_id).as_element_mut()?;
+        let input_id = self.state.document.borrow().as_ref()?.focused_input?;
+        if !self.dispatch_event(input_id, "keydown") {
+            return Some(());
+        }
+        let mut guard = self.state.document.borrow_mut();
+        let el = guard.as_mut()?.dom.node_mut(input_id).as_element_mut()?;
         el.attributes.entry("value".into()).or_default().push(ch);
+        drop(guard);
         self.render_and_commit();
         Some(())
     }
     fn handle_backspace(&mut self) -> Option<()> {
-        let document = self.document.as_mut()?;
-        let input_id = document.focused_input?;
-        let el = document.dom.node_mut(input_id).as_element_mut()?;
+        let input_id = self.state.document.borrow().as_ref()?.focused_input?;
+        if !self.dispatch_event(input_id, "keydown") {
+            return Some(());
+        }
+        let mut guard = self.state.document.borrow_mut();
+        let el = guard.as_mut()?.dom.node_mut(input_id).as_element_mut()?;
         el.attributes.get_mut("value")?.pop()?;
+        drop(guard);
         self.render_and_commit();
         Some(())
     }
@@ -217,56 +374,76 @@ pub fn spawn_tab_thread<F>(
     net_tx: mpsc::Sender<NetRequest>,
     fonts: Arc<FontEngine>,
     emit: F,
-) -> mpsc::Sender<UiToTab>
+) -> TabSender
 where
     F: Fn(TabToUi) + Send + 'static,
 {
-    let (tx, rx) = mpsc::channel::<UiToTab>();
-
+    let (tx, rx) = mpsc::channel::<TabTask>();
+    let tab_tx = tx.clone();
     thread::spawn(move || {
+        let state = Rc::new(TabState {
+            net_tx,
+            tab_tx,
+            scheduler: RefCell::new(TaskScheduler::default()),
+            document: RefCell::new(None),
+            needs_render: Cell::new(false),
+        });
         let mut worker = TabWorker {
             tab_id,
-            net_tx,
             fonts,
             emit,
             viewport_width: viewport_width.max(1.0),
             history: Vec::new(),
-            scheduler: TaskScheduler::default(),
-            document: None,
+            state,
+            js: None,
         };
         loop {
-            match worker.scheduler.next_wakeup(Instant::now()) {
+            let wakeup = worker.state.scheduler.borrow().next_wakeup(Instant::now());
+            match wakeup {
                 None => match rx.recv() {
-                    Ok(msg) => worker.scheduler.enqueue(msg),
+                    Ok(msg) => worker.state.scheduler.borrow_mut().enqueue(msg),
                     Err(_) => break,
                 },
                 Some(wait) if wait.is_zero() => {
                     while let Ok(msg) = rx.try_recv() {
-                        worker.scheduler.enqueue(msg);
+                        worker.state.scheduler.borrow_mut().enqueue(msg);
                     }
                 }
                 Some(wait) => match rx.recv_timeout(wait) {
-                    Ok(msg) => worker.scheduler.enqueue(msg),
+                    Ok(msg) => worker.state.scheduler.borrow_mut().enqueue(msg),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 },
             }
-            if let Some(task) = worker.scheduler.pop_ready(Instant::now()) {
-                worker.handle(task)
+            let task = worker
+                .state
+                .scheduler
+                .borrow_mut()
+                .pop_ready(Instant::now());
+            if let Some(task) = task {
+                if !worker.handle(task) {
+                    break;
+                }
+                worker.after_js();
             }
-            if worker.scheduler.take_due_frame(Instant::now()) {
-                worker.render_and_commit();
+            if worker
+                .state
+                .scheduler
+                .borrow_mut()
+                .take_due_frame(Instant::now())
+            {
+                worker.run_frame();
             }
         }
     });
-    tx
+    TabSender(tx)
 }
 
 fn build_form_submission(
     dom: &DomTree,
     base_url: &Url,
     button_id: NodeId,
-) -> Option<(Url, HttpMethod)> {
+) -> Option<(NodeId, Url, HttpMethod)> {
     let form_id = successors(Some(button_id), |&cur| dom.node(cur).parent)
         .find(|&id| dom.node(id).as_element().is_some_and(|el| el.tag == "form"))?;
     let form = dom.node(form_id).as_element()?;
@@ -293,9 +470,10 @@ fn build_form_submission(
         .collect::<Vec<_>>()
         .join("&");
     match is_post {
-        true => Some((target_url, HttpMethod::Post(encoded))),
-        false if encoded.is_empty() => Some((target_url, HttpMethod::Get)),
+        true => Some((form_id, target_url, HttpMethod::Post(encoded))),
+        false if encoded.is_empty() => Some((form_id, target_url, HttpMethod::Get)),
         false => Some((
+            form_id,
             target_url.resolve(format!("?{encoded}").as_str()).ok()?,
             HttpMethod::Get,
         )),
@@ -592,6 +770,335 @@ mod tests {
             c,
             DisplayCommand::Rect { color, .. } if *color == Color::rgb(0, 255, 0)
         )));
+        assert!(origin_b.accept().is_err());
+
+        drop(tab_tx);
+        server_a.join().unwrap();
+    }
+
+    fn collect_texts(tree: &DisplayTree) -> Vec<String> {
+        tree.commands()
+            .iter()
+            .filter_map(|c| match c {
+                DisplayCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn runs_comment_js_prevents_overlong_submit_and_blocks_cross_origin_script_under_csp() {
+        let origin_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_a = origin_a.local_addr().unwrap().port();
+        let origin_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_b = origin_b.local_addr().unwrap().port();
+        origin_b.set_nonblocking(true).unwrap();
+
+        let (post_tx, post_rx) = mpsc::channel();
+        let server_a = thread::spawn(move || {
+            let comment_js = r#"
+                var allow_submit = true;
+                function lengthCheck() {
+                  var input = document.querySelectorAll("input")[0];
+                  var strong = document.querySelectorAll("strong")[0];
+                  var value = input.getAttribute("value");
+                  allow_submit = value.length <= 5;
+                  strong.innerHTML = allow_submit ? "" : "Comment too long!";
+                }
+                document.querySelectorAll("input")[0].addEventListener("keydown", lengthCheck);
+                document.querySelectorAll("form")[0].addEventListener("submit", function (e) {
+                  if (!allow_submit) e.preventDefault();
+                });
+            "#;
+            for _ in 0..3 {
+                let (mut stream, _) = origin_a.accept().unwrap();
+                let (req_line, body) = read_http_request(&mut stream);
+                let resp = if req_line.starts_with("GET /comment.js ") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{comment_js}",
+                        comment_js.len()
+                    )
+                } else if req_line.starts_with("POST /add ") {
+                    post_tx.send(body).unwrap();
+                    let html = "<body><p>Saved</p></body>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    )
+                } else {
+                    let html = format!(
+                        "<body>\
+                         <form action=\"/add\" method=\"post\">\
+                         <p><input name=\"guest\"></p>\
+                         <p><button>Sign</button></p>\
+                         </form>\
+                         <p><strong></strong></p>\
+                         <script src=\"/comment.js\"></script>\
+                         <script src=\"http://127.0.0.1:{port_b}/evil.js\"></script>\
+                         </body>"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'self'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    )
+                };
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let net_tx = spawn_network_thread();
+        let fonts = Arc::new(FontEngine::load_system().unwrap());
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let tab_tx = spawn_tab_thread(TabId(0), 600.0, net_tx, fonts, move |msg| {
+            let _ = ui_tx.send(msg);
+        });
+
+        tab_tx
+            .send(UiToTab::LoadUrl(
+                Url::parse(&format!("http://127.0.0.1:{port_a}/")).unwrap(),
+            ))
+            .unwrap();
+        let (_, form_tree) = recv_commit(&ui_rx);
+        // 跨源 <script> 被 CSP 拦截，连 TCP 连接都没建立
+        assert!(origin_b.accept().is_err());
+
+        let outlines: Vec<_> = form_tree
+            .commands()
+            .iter()
+            .filter_map(|c| match c {
+                DisplayCommand::Outline { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outlines.len(), 2);
+
+        // 聚焦输入框并键入 7 个字符（第 7 次 keydown 读到 6 > 5，触发提示并禁止提交）
+        tab_tx
+            .send(UiToTab::Click {
+                x: outlines[0].x + 5.0,
+                y: outlines[0].y + 5.0,
+            })
+            .unwrap();
+        let mut last_tree = form_tree;
+        for ch in "1234567".chars() {
+            tab_tx.send(UiToTab::KeyInput(ch)).unwrap();
+            last_tree = recv_commit(&ui_rx).1;
+        }
+        assert!(collect_texts(&last_tree).iter().any(|t| t == "Comment"));
+
+        // 超长状态下点击提交，submit 被 e.preventDefault() 拦截，不发 POST
+        tab_tx
+            .send(UiToTab::Click {
+                x: outlines[1].x + 5.0,
+                y: outlines[1].y + 5.0,
+            })
+            .unwrap();
+        assert!(post_rx.recv_timeout(Duration::from_millis(120)).is_err());
+
+        // 退格删到 4 个字符（<= 5），再次触发 keydown 清除错误并放行提交
+        for _ in 0..3 {
+            tab_tx.send(UiToTab::Backspace).unwrap();
+            last_tree = recv_commit(&ui_rx).1;
+        }
+        assert!(!collect_texts(&last_tree).iter().any(|t| t == "Comment"));
+
+        tab_tx
+            .send(UiToTab::Click {
+                x: outlines[1].x + 5.0,
+                y: outlines[1].y + 5.0,
+            })
+            .unwrap();
+        let (submitted_url, saved_tree) = recv_commit(&ui_rx);
+        assert_eq!(
+            submitted_url,
+            Url::parse(&format!("http://127.0.0.1:{port_a}/add")).unwrap()
+        );
+        assert!(collect_texts(&saved_tree).iter().any(|t| t == "Saved"));
+        assert_eq!(
+            post_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "guest=1234"
+        );
+
+        drop(tab_tx);
+        server_a.join().unwrap();
+    }
+
+    #[test]
+    fn runs_microtasks_timers_raf_async_xhr_and_drops_stale_xhr_after_navigation() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (slow_hit_tx, slow_hit_rx) = mpsc::channel();
+        let (release_slow_tx, release_slow_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (req_line, _) = read_http_request(&mut stream);
+                let body = if req_line.starts_with("GET /page1 ") {
+                    r#"<body>
+                    <div id="log"></div>
+                    <div id="status">init</div>
+                    <script>
+                      var out = [];
+                      var logEl = document.querySelectorAll("div")[0];
+                      var statusEl = document.querySelectorAll("div")[1];
+                      function flush() { logEl.innerHTML = out.join("|"); }
+
+                      setTimeout(function () { out.push("timer"); flush(); }, 0);
+                      requestAnimationFrame(function () {
+                        out.push("raf");
+                        Promise.resolve().then(function () { out.push("raf_micro"); flush(); });
+                      });
+                      Promise.resolve().then(function () {
+                        out.push("micro1");
+                        queueMicrotask(function () { out.push("micro2"); flush(); });
+                      });
+                      out.push("sync");
+                      flush();
+
+                      var xhr = new XMLHttpRequest();
+                      xhr.open("GET", "/slow", true);
+                      xhr.onload = function () { statusEl.innerHTML = xhr.responseText; };
+                      xhr.send();
+                    </script>
+                    </body>"#
+                        .to_string()
+                } else if req_line.starts_with("GET /slow ") {
+                    slow_hit_tx.send(()).unwrap();
+                    release_slow_rx.recv().unwrap();
+                    "STALE_XHR".to_string()
+                } else if req_line.starts_with("GET /page2 ") {
+                    r#"<body>
+                    <div id="status">fresh</div>
+                    <script>
+                      var statusEl = document.querySelectorAll("div")[0];
+                      var xhr = new XMLHttpRequest();
+                      xhr.open("GET", "/fast", true);
+                      xhr.onload = function () { statusEl.innerHTML = xhr.responseText; };
+                      xhr.send();
+                    </script>
+                    </body>"#
+                        .to_string()
+                } else {
+                    "FRESH_XHR".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let net_tx = spawn_network_thread();
+        let fonts = Arc::new(FontEngine::load_system().unwrap());
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let tab_tx = spawn_tab_thread(TabId(0), 600.0, net_tx, fonts, move |msg| {
+            let _ = ui_tx.send(msg);
+        });
+
+        tab_tx
+            .send(UiToTab::LoadUrl(
+                Url::parse(&format!("http://127.0.0.1:{port}/page1")).unwrap(),
+            ))
+            .unwrap();
+
+        // 首帧已包含同步代码与 Promise + queueMicrotask 微任务
+        let (_, first_tree) = recv_commit(&ui_rx);
+        assert!(
+            collect_texts(&first_tree)
+                .iter()
+                .any(|t| t == "sync|micro1|micro2")
+        );
+
+        // 等待 setTimeout(0) 和 16ms rAF（含 rAF 内微任务）相继提交
+        let mut saw_raf = false;
+        for _ in 0..4 {
+            let (_, tree) = recv_commit(&ui_rx);
+            if collect_texts(&tree)
+                .iter()
+                .any(|t| t == "sync|micro1|micro2|timer|raf|raf_micro")
+            {
+                saw_raf = true;
+                break;
+            }
+        }
+        assert!(saw_raf, "expected timer -> raf -> raf_micro frame commit");
+
+        // 确认慢 XHR 正在路上，此时切换到 /page2，再放行慢 XHR
+        slow_hit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        tab_tx
+            .send(UiToTab::LoadUrl(
+                Url::parse(&format!("http://127.0.0.1:{port}/page2")).unwrap(),
+            ))
+            .unwrap();
+        release_slow_tx.send(()).unwrap();
+
+        // /page2 应先渲染 fresh，再由 /fast 异步 XHR 更新为 FRESH_XHR，绝不出现 STALE_XHR
+        let mut saw_fresh_xhr = false;
+        for _ in 0..4 {
+            let (url, tree) = recv_commit(&ui_rx);
+            let texts = collect_texts(&tree);
+            assert!(
+                !texts.iter().any(|t| t == "STALE_XHR"),
+                "stale XHR from page1 leaked into {url:?}"
+            );
+            if url == Url::parse(&format!("http://127.0.0.1:{port}/page2")).unwrap()
+                && texts.iter().any(|t| t == "FRESH_XHR")
+            {
+                saw_fresh_xhr = true;
+                break;
+            }
+        }
+        assert!(saw_fresh_xhr);
+
+        drop(tab_tx);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn blocks_cross_origin_xhr_and_exposes_js_error() {
+        let origin_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_a = origin_a.local_addr().unwrap().port();
+        let origin_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_b = origin_b.local_addr().unwrap().port();
+        origin_b.set_nonblocking(true).unwrap();
+
+        let server_a = thread::spawn(move || {
+            let (mut stream, _) = origin_a.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            let html = format!(
+                "<body><p>ok</p><script>\
+                 try {{\
+                   var x = new XMLHttpRequest();\
+                   x.open('GET', 'http://127.0.0.1:{port_b}/secret', true);\
+                   x.send();\
+                 }} catch (e) {{\
+                   document.querySelectorAll('p')[0].innerHTML = 'XHR_BLOCKED';\
+                 }}\
+                 </script></body>"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let net_tx = spawn_network_thread();
+        let fonts = Arc::new(FontEngine::load_system().unwrap());
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let tab_tx = spawn_tab_thread(TabId(0), 600.0, net_tx, fonts, move |msg| {
+            let _ = ui_tx.send(msg);
+        });
+
+        tab_tx
+            .send(UiToTab::LoadUrl(
+                Url::parse(&format!("http://127.0.0.1:{port_a}/")).unwrap(),
+            ))
+            .unwrap();
+        let (_, tree) = recv_commit(&ui_rx);
+        assert!(collect_texts(&tree).iter().any(|t| t == "XHR_BLOCKED"));
         assert!(origin_b.accept().is_err());
 
         drop(tab_tx);
